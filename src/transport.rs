@@ -66,7 +66,13 @@ impl Transport for UsbTransport {
         }
         let device = found.ok_or_else(|| anyhow!("No EDL device found ({vid:04x}:{pid:04x}). Is it connected?"))?;
         let mut handle = device.open()?;
-        handle.set_auto_detach_kernel_driver(true).ok();
+        // Python parity: NEVER auto-detach (rusb re-ATTACHES the kernel driver
+        // on release/exit — on Android/OTG this can leave the usb host stack in
+        // a bad state, and the NEXT process' first write then panics usbfs and
+        // the phone reboots). Python only detaches if a kernel driver is active.
+        if let Ok(true) = handle.kernel_driver_active(0) {
+            let _ = handle.detach_kernel_driver(0);
+        }
         let desc = device.config_descriptor(0)?;
         let mut ep_out = None;
         let mut ep_in = None;
@@ -506,6 +512,7 @@ impl Transport for TermuxTransport {
         for chunk in data.chunks(MAX_USB_BULK_BUFFER_SIZE) {
             let mut tries = 0;
             loop {
+                wire_log("WR>", chunk.len(), ""); // log intent BEFORE transfer so panics are visible
                 match h.write_bulk(self.ep_out, chunk, Duration::from_secs(5)) {
                     Ok(n) => {
                         wire_log("WR", n, "");
