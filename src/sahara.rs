@@ -223,7 +223,11 @@ impl<'a> Sahara<'a> {
                 }
                 return "sahara".into();
             }
-            if v.windows(5).any(|w| w == b"<?xml") {
+            // Device already in firehose mode from a previous run (python:
+            // "Mode detected: firehose" via a nop probe). Probe it here too.
+            let _ = self.cdc.write(b"<?xml version=\"1.0\" ?><data><nop /></data>");
+            let res = self.raw_read(0x40, 1000);
+            if res.windows(5).any(|w| w == b"<?xml") {
                 return "firehose".into();
             }
         }
