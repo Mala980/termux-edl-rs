@@ -363,10 +363,13 @@ impl TermuxTransport {
 
     /// Open a Termux device node and wrap the FD with libusb.
     pub fn connect_node(node: &str) -> Result<Self> {
+        wire_log("PROC-START", 0, node);
         let fd = Self::open_node_fd(node)?;
+        wire_log("FD-OK", 0, node);
         let ctx = WeakCtx::new_android()?;
         let handle = unsafe { ctx.open_device_with_fd(fd) }
             .map_err(|e| anyhow!("libusb_wrap_sys_device({node}) failed: {e}"))?;
+        wire_log("WRAP-OK", 0, node);
         Ok(Self { handle: Some(handle), fd, ep_out: 0x01, ep_in: 0x81, maxsize: 512 })
     }
 
@@ -471,6 +474,11 @@ use std::sync::Mutex;
 static WIRE_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static WIRE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// Log a free-form note into the wire log (lifecycle events).
+pub fn wire_note(msg: &str) {
+    wire_log("NOTE", 0, msg);
+}
+
 pub fn wire_log(dir: &str, len: usize, res: &str) {
     if let Ok(mut g) = WIRE_LOG.lock() {
         if g.is_none() {
@@ -486,9 +494,11 @@ pub fn wire_log(dir: &str, len: usize, res: &str) {
             let _ = writeln!(f, "{:?} {} {} {}", start.elapsed(), dir, len, res);
             // Panic-proof: force to storage periodically so the log
             // survives a kernel panic (every line was too slow).
+            // Sync early entries (startup/first ops — the boot-critical window)
+            // every line; later, every 64 lines to keep big transfers fast.
             static SYNC_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = SYNC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n % 64 == 0 {
+            if n % 64 == 0 || n < 30 {
                 let _ = f.sync_data();
             }
         }

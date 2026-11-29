@@ -200,18 +200,24 @@ impl<'a> Sahara<'a> {
             return "sahara".into();
         }
         if v.windows(5).any(|w| w == b"<?xml") {
+            crate::transport::wire_note("first read: xml -> firehose");
             return "firehose".into();
         }
         if !v.is_empty() && v[0] == 0x7E {
+            crate::transport::wire_note("first read: 0x7E -> nandprg");
             return "nandprg".into();
         }
+        crate::transport::wire_note("first read: silent, entering wait loop");
         // Device sent NOTHING — python prints "Waiting for the device" and
         // LOOPS until HELLO_REQ arrives; it never blind-writes a hello
         // response to a silent device. A stale/stuck target from a previous
         // killed run + a blind write = host usbfs panic (phone reboots).
-        for _ in 0..15 {
+        for it in 0..15 {
+            crate::transport::wire_note(&format!("wait-loop iter {} begin", it));
             std::thread::sleep(std::time::Duration::from_millis(400));
+            crate::transport::wire_note("wait-loop post-sleep, reading");
             let v = self.raw_read(0xC * 4, 1000);
+            crate::transport::wire_note(&format!("wait-loop iter {} read len {}", it, v.len()));
             if v.len() > 1 && v[0] == 0x01 && rd_u32(&v, 0) == defs::cmd::HELLO_REQ {
                 if v.len() >= 0x18 {
                     self.info.version = rd_u32(&v, 8);
