@@ -455,6 +455,9 @@ pub fn wire_log(dir: &str, len: usize, res: &str) {
             let start = WIRE_START.get_or_init(std::time::Instant::now);
             use std::io::Write;
             let _ = writeln!(f, "{:?} {} {} {}", start.elapsed(), dir, len, res);
+            // Panic-proof: the log must survive a kernel panic, so force it
+            // to storage on every line (diagnostic builds only, small logs).
+            let _ = f.sync_data();
         }
     }
 }
