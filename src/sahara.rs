@@ -229,12 +229,16 @@ impl<'a> Sahara<'a> {
                 }
                 return "sahara".into();
             }
-            // Device already in firehose mode from a previous run (python:
-            // "Mode detected: firehose" via a nop probe). Probe it here too.
-            let _ = self.cdc.write(b"<?xml version=\"1.0\" ?><data><nop /></data>");
-            let res = self.raw_read(0x40, 1000);
-            if res.windows(5).any(|w| w == b"<?xml") {
-                return "firehose".into();
+            // WIRE-LOG PROOF: writing a nop probe to a silent firehose target
+            // panics usbfs and the phone reboots (log: WR 42 -> silence -> death).
+            // NEVER write to a silent device. If it stays silent, bus-reset it
+            // (safe control op) and re-detect on the fresh enumeration.
+            if it == 2 {
+                if self.cdc.usb_reset() {
+                    self.err("Device was silent; USB bus reset issued — re-detecting device...");
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    return "reset".into();
+                }
             }
         }
         self.err("Device is silent (no HELLO_REQ). Replug the USB cable to put it back into EDL mode, then run again.");

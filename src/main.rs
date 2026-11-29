@@ -241,11 +241,40 @@ fn run(args: Args) -> Result<()> {
     t.connect(vid, pid)?;
 
     // --- Sahara stage ---
-    let mut sah = sahara::Sahara::new(t.as_mut(), args.debugmode);
-    let mut mode = sah.connect();
-    if mode == "error" {
-        return Err(anyhow!("Connection detected as error, quitting."));
+    // Detect mode; if the device sat silent and was bus-reset (leftover state
+    // after a previous run), the node died — re-discover and reconnect like
+    // python's "Waiting for the device" loop.
+    // Detect mode; if the device sat silent and was bus-reset (leftover state
+    // after a previous run), the node died — re-discover and reconnect like
+    // python's "Waiting for the device" loop. Recursion keeps borrows clean.
+    // Detect mode. If the device sat silent and was bus-reset (leftover state
+    // after a previous run), the node died — re-discover and reconnect like
+    // python's "Waiting for the device" loop. Sahara state (mode/info/
+    // programmer) is plain data, so we clone it out and rebuild the object
+    // after the (possibly reconnected) transport is final.
+    let mut mode = String::new();
+    let mut det_info = sahara::SaharaInfo { version: 2, ..Default::default() };
+    let mut det_prog: Option<String> = None;
+    for attempt in 0..3 {
+        let mut s = sahara::Sahara::new(t.as_mut(), args.debugmode);
+        mode = s.connect();
+        if mode != "reset" {
+            det_info = s.info.clone();
+            det_prog = s.programmer.clone();
+            break;
+        }
+        // s dropped at end of iteration (borrow released).
+        if attempt == 2 {
+            return Err(anyhow!("Device still silent after 3 resets — replug the cable."));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        t = open_transport(&args)?;
+        t.connect(vid, pid)?;
     }
+    let mut sah = sahara::Sahara::new(t.as_mut(), args.debugmode);
+    sah.info = det_info;
+    sah.programmer = det_prog;
+
 
     let loaderdb = loader_db::LoaderDb::scan("Loaders");
 

@@ -13,6 +13,11 @@ pub trait Transport: Send {
     fn max_packet(&self) -> usize {
         MAX_USB_BULK_BUFFER_SIZE
     }
+    /// Bus reset (USBDEVFS_RESET ioctl) — safe control op for silent devices.
+    /// Returns false when unsupported (serial transports).
+    fn usb_reset(&self) -> bool {
+        false
+    }
 }
 
 pub struct UsbTransport {
@@ -255,7 +260,10 @@ impl Drop for TermuxTransport {
     }
 }
 
+const USBDEVFS_RESET: u32 = 21771; // _IO('U', 11)
+
 extern "C" {
+    fn ioctl(fd: i32, req: u32, arg: usize) -> i32;
     fn close(fd: i32) -> i32;
     fn socketpair(domain: i32, typ: i32, protocol: i32, sv: *mut i32) -> i32;
     fn sendmsg(fd: i32, msg: *const Msghdr, flags: i32) -> isize;
@@ -377,6 +385,17 @@ impl TermuxTransport {
     pub fn device_descriptor(&self) -> Result<rusb::DeviceDescriptor> {
         let h = self.handle.as_ref().ok_or_else(|| anyhow!("not connected"))?;
         Ok(h.device().device_descriptor()?)
+    }
+
+    /// Bus reset of the target (like physically replugging). Safe control op —
+    /// never a bulk write to a silent/confused device. After this the handle is
+    /// dead and the device re-enumerates (possibly under a new node).
+    fn usb_reset(&self) -> bool {
+        if self.fd < 0 { return false; }
+        wire_note("issuing USBDEVFS_RESET");
+        let r = unsafe { ioctl(self.fd, USBDEVFS_RESET, 0) };
+        wire_note(&format!("USBDEVFS_RESET ret {}", r));
+        r == 0
     }
 
     fn discover_endpoint_defaults(&mut self, vid: u16, pid: u16) {
