@@ -455,9 +455,13 @@ pub fn wire_log(dir: &str, len: usize, res: &str) {
             let start = WIRE_START.get_or_init(std::time::Instant::now);
             use std::io::Write;
             let _ = writeln!(f, "{:?} {} {} {}", start.elapsed(), dir, len, res);
-            // Panic-proof: the log must survive a kernel panic, so force it
-            // to storage on every line (diagnostic builds only, small logs).
-            let _ = f.sync_data();
+            // Panic-proof: force to storage periodically so the log
+            // survives a kernel panic (every line was too slow).
+            static SYNC_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = SYNC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 64 == 0 {
+                let _ = f.sync_data();
+            }
         }
     }
 }

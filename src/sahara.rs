@@ -205,52 +205,29 @@ impl<'a> Sahara<'a> {
         if !v.is_empty() && v[0] == 0x7E {
             return "nandprg".into();
         }
-        // Proactive handshake attempt (as in original connect() else-branch).
-        let hello_rsp: Vec<u8> = [
-            defs::cmd::HELLO_RSP.to_le_bytes(),
-            0x30u32.to_le_bytes(),
-            2u32.to_le_bytes(), 1u32.to_le_bytes(), 0u32.to_le_bytes(),
-            defs::mode::COMMAND.to_le_bytes(),
-            1u32.to_le_bytes(), 2u32.to_le_bytes(), 3u32.to_le_bytes(),
-            4u32.to_le_bytes(), 5u32.to_le_bytes(), 6u32.to_le_bytes(),
-        ]
-        .concat();
-        let _ = self.cdc.write(&hello_rsp);
-        let res = self.raw_read(0x40, 2000);
-        if res.len() >= 4 {
-            match rd_u32(&res, 0) {
-                defs::cmd::HELLO_REQ => {
-                    self.info.version = 2;
-                    return "sahara".into();
+        // Device sent NOTHING — python prints "Waiting for the device" and
+        // LOOPS until HELLO_REQ arrives; it never blind-writes a hello
+        // response to a silent device. A stale/stuck target from a previous
+        // killed run + a blind write = host usbfs panic (phone reboots).
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let v = self.raw_read(0xC * 4, 1000);
+            if v.len() > 1 && v[0] == 0x01 && rd_u32(&v, 0) == defs::cmd::HELLO_REQ {
+                if v.len() >= 0x18 {
+                    self.info.version = rd_u32(&v, 8);
+                    self.dbg(&format!(
+                        "protocol version {}, pktsize {:#x}",
+                        self.info.version,
+                        rd_u32(&v, 16)
+                    ));
                 }
-                defs::cmd::CMD_READY => {
-                    self.info("Sahara device ready (proactive handshake)");
-                    return "sahara".into();
-                }
-                defs::cmd::END_TRANSFER => return "sahara".into(),
-                _ => {}
+                return "sahara".into();
+            }
+            if v.windows(5).any(|w| w == b"<?xml") {
+                return "firehose".into();
             }
         }
-        if res.windows(5).any(|w| w == b"<?xml") {
-            return "firehose".into();
-        }
-        // Try a firehose nop probe.
-        let _ = self.cdc.write(b"<?xml version=\"1.0\" ?><data><nop /></data>");
-        let res = self.raw_read(0x40, 1000);
-        if res.windows(5).any(|w| w == b"<?xml") {
-            return "firehose".into();
-        }
-        // Try a streaming nandprg probe.
-        let probe: Vec<u8> = vec![
-            0x7E, 0x11, 0x00, 0x12, 0x00, 0xA0, 0xE3, 0x00, 0x00, 0xC1, 0xE5, 0x01, 0x40, 0xA0, 0xE3,
-            0x1E, 0xFF, 0x2F, 0xE1, 0x4B, 0xD9, 0x7E,
-        ];
-        let _ = self.cdc.write(&probe);
-        let res = self.raw_read(0x40, 1500);
-        if res.len() > 1 && res[1] == 0x12 {
-            return "nandprg".into();
-        }
-        self.err("Device is in Sahara error state, please reboot the device.");
+        self.err("Device is silent (no HELLO_REQ). Replug the USB cable to put it back into EDL mode, then run again.");
         "error".into()
     }
 
