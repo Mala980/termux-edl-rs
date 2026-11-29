@@ -233,7 +233,30 @@ pub struct TermuxTransport {
     maxsize: usize,
 }
 
+impl Drop for TermuxTransport {
+    fn drop(&mut self) {
+        // Python close() parity: explicitly release the interface and close
+        // the handle BEFORE the fd. Without an explicit release, the kernel
+        // keeps the claimed interface (and possibly pending URBs) across
+        // process exit; the next open's very first read then corrupts usbfs
+        // and the phone reboots.
+        if let Some(h) = self.handle.take() {
+            // Python close() parity: explicit libusb_release_interface before the
+            // handle is dropped. Without it the kernel keeps the claim across
+            // process exit; the next open's first read then panics usbfs and the
+            // phone reboots. Dropping h performs libusb_close.
+            let _ = h.release_interface(0);
+            // h dropped here -> libusb_close
+        }
+        if self.fd >= 0 {
+            unsafe { close(self.fd) };
+            self.fd = -1;
+        }
+    }
+}
+
 extern "C" {
+    fn close(fd: i32) -> i32;
     fn socketpair(domain: i32, typ: i32, protocol: i32, sv: *mut i32) -> i32;
     fn sendmsg(fd: i32, msg: *const Msghdr, flags: i32) -> isize;
     fn recvmsg(fd: i32, msg: *mut Msghdr, flags: i32) -> isize;
