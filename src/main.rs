@@ -189,6 +189,11 @@ fn open_transport(args: &Args) -> Result<Box<dyn Transport>> {
         // Termux: must use termux-usb fd passing. Find the matching node by
         // opening each candidate and comparing VID/PID (like python _try_device).
         let (vid, pid) = resolve_vid_pid(args);
+        // After a clean-exit power-reset the target re-boots into fresh EDL
+        // mode (re-enumerating under a NEW node); it needs a few seconds to
+        // become ready, so retry detection for up to ~15 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
         let nodes = TermuxTransport::list_nodes();
         for node in &nodes {
             match TermuxTransport::connect_node(node) {
@@ -206,7 +211,12 @@ fn open_transport(args: &Args) -> Result<Box<dyn Transport>> {
                 Err(e) => eprintln!("[LIB] {node}: {e}"),
             }
         }
+        if std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            continue; // target may still be re-booting into EDL after power-reset
+        }
         anyhow::bail!("No EDL device {vid:04x}:{pid:04x} found via termux-usb. Grant USB permission and replug.");
+        }
     }
     Ok(Box::new(UsbTransport::new()))
 }
