@@ -235,6 +235,287 @@ fn resolve_vid_pid(args: &Args) -> (u16, u16) {
     (0x05c6, 0x9008)
 }
 
+fn dispatch<'a>(
+    fh: &mut crate::firehose::Firehose<'a>,
+    args: &Args,
+    luns: &[u32],
+    ss: u32,
+) -> Result<()> {
+    
+        if args.nop {
+            fh.cmd_nop()?;
+            return Ok(());
+        }
+    
+        if args.getstorageinfo {
+            fh.cmd_getstorageinfo()?;
+            return Ok(());
+        }
+    
+        if let Some(mode_r) = &args.reset {
+            let mode = mode_r.clone().unwrap_or_else(|| "reset".into());
+            fh.cmd_reset(&mode);
+            return Ok(());
+        }
+    
+        if args.printgpt {
+            for lun in luns {
+                match fh.get_gpt(*lun, Some(ss))? {
+                    Some((_, g)) => {
+                        println!("\nParsing Lun {lun}:");
+                        println!("{}", g.tostring());
+                    }
+                    None => eprintln!("Couldn't parse GPT on lun {lun}"),
+                }
+            }
+            return Ok(());
+        }
+    
+        if let Some(dir) = &args.gpt {
+            std::fs::create_dir_all(dir)?;
+            for lun in luns {
+                if let Some((data, g)) = fh.get_gpt(*lun, Some(ss))? {
+                    std::fs::write(format!("{dir}/gpt_main{lun}.bin"), &data)?;
+                    println!("Dumped GPT from Lun {lun} to {dir}/gpt_main{lun}.bin");
+                    let backup = data[ss as usize * 2..].to_vec();
+                    std::fs::write(format!("{dir}/gpt_backup{lun}.bin"), backup)?;
+                } else {
+                    eprintln!("Couldn't fetch GPT on lun {lun}");
+                }
+            }
+            return Ok(());
+        }
+    
+        if let Some(parts) = &args.r {
+            let (partitionname, filename) = (parts[0].clone(), parts[1].clone());
+            let parts_list: Vec<&str> = partitionname.split(',').collect();
+            let files: Vec<&str> = filename.split(',').collect();
+            if parts_list.len() != files.len() {
+                return Err(anyhow!("You need to give as many filenames as given partitions."));
+            }
+            for (i, partition) in parts_list.iter().enumerate() {
+                if *partition == "gpt" {
+                    for lun in luns {
+                        let out = format!("{}.lun{lun}", files[i]);
+                        fh.cmd_read(*lun, 0, 32, &out, true)?;
+                    }
+                    continue;
+                }
+                let mut done = false;
+                for lun in luns {
+                    if let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? {
+                        if let Some(p) = g.partentries.get(partition.to_lowercase().as_str())
+                            .or_else(|| g.partentries.get(partition as &str))
+                        {
+                            if fh.cmd_read(*lun, p.sector, p.sectors, files[i], true)? {
+                                done = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !done {
+                    eprintln!("Error: Couldn't detect partition: {partition}");
+                }
+            }
+            return Ok(());
+        }
+    
+        if let Some(dir) = &args.rl {
+            std::fs::create_dir_all(dir)?;
+            for lun in luns {
+                let storedir = if luns.len() > 1 {
+                    let d = format!("{dir}/lun{lun}");
+                    std::fs::create_dir_all(&d)?;
+                    d
+                } else {
+                    dir.clone()
+                };
+                if let Some((data, g)) = fh.get_gpt(*lun, Some(ss))? {
+                    std::fs::write(format!("{storedir}/gpt_main{lun}.bin"), &data)?;
+                    for (name, p) in &g.partentries {
+                        let out = format!("{storedir}/{name}.bin");
+                        println!("Dumping partition {name} with sector count {} as {out}.", p.sectors);
+                        let _ = fh.cmd_read(*lun, p.sector, p.sectors, &out, true);
+                    }
+                } else {
+                    eprintln!("Couldn't fetch GPT on lun {lun}");
+                }
+            }
+            return Ok(());
+        }
+    
+        if let Some(filename) = &args.rf {
+            for lun in luns {
+                if let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? {
+                    let out = if luns.len() > 1 { format!("{filename}.lun{lun}") } else { filename.clone() };
+                    println!("Dumping flash with sector count {} as {out}.", g.totalsectors);
+                    fh.cmd_read(*lun, 0, g.totalsectors, &out, true)?;
+                }
+            }
+            return Ok(());
+        }
+    
+        if let Some(parts) = &args.rs {
+            let (start, nsect, filename) = (parts[0].clone(), parts[1].clone(), parts[2].clone());
+            let start: u64 = parse_num(&start)?;
+            let nsect: u64 = parse_num(&nsect)?;
+            for lun in luns {
+                let out = if luns.len() > 1 { format!("{filename}.lun{lun}") } else { filename.clone() };
+                fh.cmd_read(*lun, start, nsect, &out, true)?;
+            }
+            return Ok(());
+        }
+    
+        if let Some(parts) = &args.w {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            let (partitionname, filename) = (parts[0].clone(), parts[1].clone());
+            let parts_list: Vec<&str> = partitionname.split(',').collect();
+            let files: Vec<&str> = filename.split(',').collect();
+            if parts_list.len() != files.len() {
+                return Err(anyhow!("You need to give as many filenames as given partitions."));
+            }
+            for (i, partition) in parts_list.iter().enumerate() {
+                let size = std::fs::metadata(files[i])?.len();
+                let sectors = size.div_ceil(ss as u64);
+                let (lun, start) = if partition.eq_ignore_ascii_case("gpt") {
+                    (args.lun.unwrap_or(0), 0)
+                } else {
+                    let mut found = None;
+                    for l in luns {
+                        if let Some((_, g)) = fh.get_gpt(*l, Some(ss))? {
+                            if let Some(p) = g.partentries.get(partition.to_lowercase().as_str())
+                                .or_else(|| g.partentries.get(partition as &str))
+                            {
+                                if sectors > p.sectors {
+                                    return Err(anyhow!(
+                                        "Error: {} has {sectors} sectors but partition only has {}.",
+                                        files[i], p.sectors
+                                    ));
+                                }
+                                found = Some((*l, p.sector));
+                                break;
+                            }
+                        }
+                    }
+                    found.ok_or_else(|| anyhow!("Couldn't detect partition: {partition}"))?
+                };
+                if fh.cmd_program(lun, start, files[i], true)? {
+                    println!("Wrote {} to sector {start}.", files[i]);
+                } else {
+                    eprintln!("Error writing {} to sector {start}.", files[i]);
+                }
+            }
+            return Ok(());
+        }
+    
+        if let Some(dir) = &args.wl {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            let lun = args.lun.unwrap_or(0);
+            let (_, g) = fh
+                .get_gpt(lun, Some(ss))?
+                .ok_or_else(|| anyhow!("Can not fetch GPT table from device"))?;
+            for entry in std::fs::read_dir(dir)?.flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                let stem = name
+                    .strip_suffix(".bin")
+                    .or_else(|| name.strip_suffix(".img"))
+                    .or_else(|| name.strip_suffix(".mbn"))
+                    .unwrap_or(&name);
+                if let Some(p) = g.partentries.get(stem) {
+                    println!("Writing {} to partition {}.", path.display(), p.name);
+                    let _ = fh.cmd_program(lun, p.sector, path.to_str().unwrap(), true);
+                } else {
+                    println!("Can't find a partition named {stem} in the gpt, but continuing anyway.");
+                }
+            }
+            return Ok(());
+        }
+    
+        if let Some(filename) = &args.wf {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            let lun = args.lun.unwrap_or(0);
+            let size = std::fs::metadata(filename)?.len();
+            let sectors = size.div_ceil(ss as u64);
+            fh.cmd_program(lun, 0, filename, true)?;
+            let _ = sectors;
+            return Ok(());
+        }
+    
+        if let Some(parts) = &args.ws {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            let (start, filename) = (parts[0].clone(), parts[1].clone());
+            let start: u64 = parse_num(&start)?;
+            let lun = args.lun.unwrap_or(0);
+            fh.cmd_program(lun, start, &filename, true)?;
+            return Ok(());
+        }
+    
+        if let Some(partition) = &args.e {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            let lun = args.lun.unwrap_or(0);
+            let (_, g) = fh
+                .get_gpt(lun, Some(ss))?
+                .ok_or_else(|| anyhow!("Couldn't fetch GPT"))?;
+            let p = g
+                .partentries
+                .get(&partition.to_lowercase())
+                .or_else(|| g.partentries.get(partition as &str))
+                .ok_or_else(|| anyhow!("Couldn't detect partition: {partition}"))?;
+            fh.cmd_erase(lun, p.sector, p.sectors, true)?;
+            return Ok(());
+        }
+    
+        if let Some(parts) = &args.es {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            let start: u64 = parse_num(&parts[0])?;
+            let nsect: u64 = parse_num(&parts[1])?;
+            let lun = args.lun.unwrap_or(0);
+            fh.cmd_erase(lun, start, nsect, true)?;
+            return Ok(());
+        }
+    
+        if let Some(filename) = &args.footer {
+            for lun in luns {
+                // crypto footer lives in the last sectors; read the tail of the disk
+                if let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? {
+                    let end = g.totalsectors;
+                    let start = end.saturating_sub(16);
+                    fh.cmd_read(*lun, start, 16, filename, true)?;
+                    println!("Dumped footer area to {filename}");
+                }
+            }
+            return Ok(());
+        }
+    
+        if args.secureboot || args.pbl.is_some() || args.qfp.is_some() {
+            return Err(anyhow!("secureboot/pbl/qfp need peek support in the loader; not implemented in this Rust port yet."));
+        }
+    
+        
+    Ok(())
+}
+
+
 fn run(args: Args) -> Result<()> {
     let mut t = open_transport(&args)?;
     let (vid, pid) = resolve_vid_pid(&args);
@@ -331,288 +612,22 @@ fn run(args: Args) -> Result<()> {
     fh.configure()?;
 
     let luns = fh.getluns(args.lun);
-    let ss = fh.cfg.sector_size;
+        let ss = fh.cfg.sector_size;
+    let luns_ref = &luns;
+    let dispatch_result = dispatch(&mut fh, &args, luns_ref, ss);
 
-    if args.nop {
-        fh.cmd_nop()?;
-        return Ok(());
-    }
-
-    if args.getstorageinfo {
-        fh.cmd_getstorageinfo()?;
-        return Ok(());
-    }
-
-    if let Some(mode_r) = &args.reset {
-        let mode = mode_r.clone().unwrap_or_else(|| "reset".into());
-        fh.cmd_reset(&mode);
-        return Ok(());
-    }
-
-    if args.printgpt {
-        for lun in &luns {
-            match fh.get_gpt(*lun, Some(ss))? {
-                Some((_, g)) => {
-                    println!("\nParsing Lun {lun}:");
-                    println!("{}", g.tostring());
-                }
-                None => eprintln!("Couldn't parse GPT on lun {lun}"),
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(dir) = &args.gpt {
-        std::fs::create_dir_all(dir)?;
-        for lun in &luns {
-            if let Some((data, g)) = fh.get_gpt(*lun, Some(ss))? {
-                std::fs::write(format!("{dir}/gpt_main{lun}.bin"), &data)?;
-                println!("Dumped GPT from Lun {lun} to {dir}/gpt_main{lun}.bin");
-                let backup = data[ss as usize * 2..].to_vec();
-                std::fs::write(format!("{dir}/gpt_backup{lun}.bin"), backup)?;
-            } else {
-                eprintln!("Couldn't fetch GPT on lun {lun}");
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(parts) = &args.r {
-        let (partitionname, filename) = (parts[0].clone(), parts[1].clone());
-        let parts_list: Vec<&str> = partitionname.split(',').collect();
-        let files: Vec<&str> = filename.split(',').collect();
-        if parts_list.len() != files.len() {
-            return Err(anyhow!("You need to give as many filenames as given partitions."));
-        }
-        for (i, partition) in parts_list.iter().enumerate() {
-            if *partition == "gpt" {
-                for lun in &luns {
-                    let out = format!("{}.lun{lun}", files[i]);
-                    fh.cmd_read(*lun, 0, 32, &out, true)?;
-                }
-                continue;
-            }
-            let mut done = false;
-            for lun in &luns {
-                if let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? {
-                    if let Some(p) = g.partentries.get(partition.to_lowercase().as_str())
-                        .or_else(|| g.partentries.get(partition as &str))
-                    {
-                        if fh.cmd_read(*lun, p.sector, p.sectors, files[i], true)? {
-                            done = true;
-                        }
-                        break;
-                    }
-                }
-            }
-            if !done {
-                eprintln!("Error: Couldn't detect partition: {partition}");
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(dir) = &args.rl {
-        std::fs::create_dir_all(dir)?;
-        for lun in &luns {
-            let storedir = if luns.len() > 1 {
-                let d = format!("{dir}/lun{lun}");
-                std::fs::create_dir_all(&d)?;
-                d
-            } else {
-                dir.clone()
-            };
-            if let Some((data, g)) = fh.get_gpt(*lun, Some(ss))? {
-                std::fs::write(format!("{storedir}/gpt_main{lun}.bin"), &data)?;
-                for (name, p) in &g.partentries {
-                    let out = format!("{storedir}/{name}.bin");
-                    println!("Dumping partition {name} with sector count {} as {out}.", p.sectors);
-                    let _ = fh.cmd_read(*lun, p.sector, p.sectors, &out, true);
-                }
-            } else {
-                eprintln!("Couldn't fetch GPT on lun {lun}");
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(filename) = &args.rf {
-        for lun in &luns {
-            if let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? {
-                let out = if luns.len() > 1 { format!("{filename}.lun{lun}") } else { filename.clone() };
-                println!("Dumping flash with sector count {} as {out}.", g.totalsectors);
-                fh.cmd_read(*lun, 0, g.totalsectors, &out, true)?;
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(parts) = &args.rs {
-        let (start, nsect, filename) = (parts[0].clone(), parts[1].clone(), parts[2].clone());
-        let start: u64 = parse_num(&start)?;
-        let nsect: u64 = parse_num(&nsect)?;
-        for lun in &luns {
-            let out = if luns.len() > 1 { format!("{filename}.lun{lun}") } else { filename.clone() };
-            fh.cmd_read(*lun, start, nsect, &out, true)?;
-        }
-        return Ok(());
-    }
-
-    if let Some(parts) = &args.w {
-        if args.skipwrite {
-            eprintln!("[edl] --skipwrite set: refusing to write.");
-            return Ok(());
-        }
-        let (partitionname, filename) = (parts[0].clone(), parts[1].clone());
-        let parts_list: Vec<&str> = partitionname.split(',').collect();
-        let files: Vec<&str> = filename.split(',').collect();
-        if parts_list.len() != files.len() {
-            return Err(anyhow!("You need to give as many filenames as given partitions."));
-        }
-        for (i, partition) in parts_list.iter().enumerate() {
-            let size = std::fs::metadata(files[i])?.len();
-            let sectors = size.div_ceil(ss as u64);
-            let (lun, start) = if partition.eq_ignore_ascii_case("gpt") {
-                (args.lun.unwrap_or(0), 0)
-            } else {
-                let mut found = None;
-                for l in &luns {
-                    if let Some((_, g)) = fh.get_gpt(*l, Some(ss))? {
-                        if let Some(p) = g.partentries.get(partition.to_lowercase().as_str())
-                            .or_else(|| g.partentries.get(partition as &str))
-                        {
-                            if sectors > p.sectors {
-                                return Err(anyhow!(
-                                    "Error: {} has {sectors} sectors but partition only has {}.",
-                                    files[i], p.sectors
-                                ));
-                            }
-                            found = Some((*l, p.sector));
-                            break;
-                        }
-                    }
-                }
-                found.ok_or_else(|| anyhow!("Couldn't detect partition: {partition}"))?
-            };
-            if fh.cmd_program(lun, start, files[i], true)? {
-                println!("Wrote {} to sector {start}.", files[i]);
-            } else {
-                eprintln!("Error writing {} to sector {start}.", files[i]);
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(dir) = &args.wl {
-        if args.skipwrite {
-            eprintln!("[edl] --skipwrite set: refusing to write.");
-            return Ok(());
-        }
-        let lun = args.lun.unwrap_or(0);
-        let (_, g) = fh
-            .get_gpt(lun, Some(ss))?
-            .ok_or_else(|| anyhow!("Can not fetch GPT table from device"))?;
-        for entry in std::fs::read_dir(dir)?.flatten() {
-            let path = entry.path();
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            let stem = name
-                .strip_suffix(".bin")
-                .or_else(|| name.strip_suffix(".img"))
-                .or_else(|| name.strip_suffix(".mbn"))
-                .unwrap_or(&name);
-            if let Some(p) = g.partentries.get(stem) {
-                println!("Writing {} to partition {}.", path.display(), p.name);
-                let _ = fh.cmd_program(lun, p.sector, path.to_str().unwrap(), true);
-            } else {
-                println!("Can't find a partition named {stem} in the gpt, but continuing anyway.");
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(filename) = &args.wf {
-        if args.skipwrite {
-            eprintln!("[edl] --skipwrite set: refusing to write.");
-            return Ok(());
-        }
-        let lun = args.lun.unwrap_or(0);
-        let size = std::fs::metadata(filename)?.len();
-        let sectors = size.div_ceil(ss as u64);
-        fh.cmd_program(lun, 0, filename, true)?;
-        let _ = sectors;
-        return Ok(());
-    }
-
-    if let Some(parts) = &args.ws {
-        if args.skipwrite {
-            eprintln!("[edl] --skipwrite set: refusing to write.");
-            return Ok(());
-        }
-        let (start, filename) = (parts[0].clone(), parts[1].clone());
-        let start: u64 = parse_num(&start)?;
-        let lun = args.lun.unwrap_or(0);
-        fh.cmd_program(lun, start, &filename, true)?;
-        return Ok(());
-    }
-
-    if let Some(partition) = &args.e {
-        if args.skipwrite {
-            eprintln!("[edl] --skipwrite set: refusing to write.");
-            return Ok(());
-        }
-        let lun = args.lun.unwrap_or(0);
-        let (_, g) = fh
-            .get_gpt(lun, Some(ss))?
-            .ok_or_else(|| anyhow!("Couldn't fetch GPT"))?;
-        let p = g
-            .partentries
-            .get(&partition.to_lowercase())
-            .or_else(|| g.partentries.get(partition as &str))
-            .ok_or_else(|| anyhow!("Couldn't detect partition: {partition}"))?;
-        fh.cmd_erase(lun, p.sector, p.sectors, true)?;
-        return Ok(());
-    }
-
-    if let Some(parts) = &args.es {
-        if args.skipwrite {
-            eprintln!("[edl] --skipwrite set: refusing to write.");
-            return Ok(());
-        }
-        let start: u64 = parse_num(&parts[0])?;
-        let nsect: u64 = parse_num(&parts[1])?;
-        let lun = args.lun.unwrap_or(0);
-        fh.cmd_erase(lun, start, nsect, true)?;
-        return Ok(());
-    }
-
-    if let Some(filename) = &args.footer {
-        for lun in &luns {
-            // crypto footer lives in the last sectors; read the tail of the disk
-            if let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? {
-                let end = g.totalsectors;
-                let start = end.saturating_sub(16);
-                fh.cmd_read(*lun, start, 16, filename, true)?;
-                println!("Dumped footer area to {filename}");
-            }
-        }
-        return Ok(());
-    }
-
-    if args.secureboot || args.pbl.is_some() || args.qfp.is_some() {
-        return Err(anyhow!("secureboot/pbl/qfp need peek support in the loader; not implemented in this Rust port yet."));
-    }
-
-    // Clean-exit parity fix: leave the target in a FRESH EDL state by issuing
-    // firehose power-reset. Without it the target stays in firehose mode, the
-    // next run's device is silent, and ANY write to a silent device panics
-    // usbfs (phone reboots — wire-log proven). With it, the next run sees
-    // HELLO_REQ immediately and the whole cycle works without replugging.
+        // Clean-exit parity fix: ALWAYS issue the firehose power-reset after the
+    // command completes (Ok OR Err) — leaving the target in a FRESH EDL state.
+    // Without it the target stays in firehose mode, the next run's device is
+    // silent, and ANY write to a silent device panics usbfs (phone reboots —
+    // wire-log proven). With it, the next run sees HELLO_REQ immediately and
+    // the whole cycle works without replugging.
     if mode == "firehose" {
         println!("[edl] Issuing firehose reset (target back to fresh EDL state for the next run)...");
         let _ = fh.cmd_reset("reset");
     }
 
-    Ok(())
+    dispatch_result
 }
 
 fn parse_num(s: &str) -> Result<u64> {
