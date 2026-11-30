@@ -85,6 +85,10 @@ impl Gpt {
         if &h[0..8] != b"EFI PART" {
             return false;
         }
+        // python parity (gpt.py:356-358): reject unknown GPT revision
+        if rd_u32(h, 0x14) != 0x10000 {
+            return false;
+        }
         let num_part_entries = rd_u32(h, 0x50);
         let part_entry_size = rd_u32(h, 0x54);
         let part_entry_start_lba = rd_u64(h, 0x48);

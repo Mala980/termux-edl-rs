@@ -32,10 +32,10 @@ pub struct FirehoseConfig {
 impl Default for FirehoseConfig {
     fn default() -> Self {
         Self {
-            memory_name: String::new(),
+            memory_name: "eMMC".into(), // python FirehoseConfig default (py:175)
             sector_size: 0,
             max_payload_size_to_target: 0x100000,
-            max_payload_size_from_target: 4096,
+            max_payload_size_from_target: 8192, // python default (py:166)
             max_xml_size: 4096,
             zlp_aware_host: 1,
             skip_storage_init: false,
@@ -43,7 +43,7 @@ impl Default for FirehoseConfig {
             pages_per_block: 0,
             target_name: "Unknown".into(),
             version: "Unknown".into(),
-            max_lun: 8,
+            max_lun: 99, // python default maxlun=99 (py:176)
         }
     }
 }
@@ -89,22 +89,42 @@ impl<'a> Firehose<'a> {
         }
     }
 
-    fn read_until_response(&mut self, timeout_ms: u32) -> Vec<u8> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(1) as u64);
+    fn read_until_response(&mut self, _timeout_ms: u32) -> Vec<u8> {
+        // python parity (py:271-281): read until "<response value" arrives;
+        // give up only after 3 CONSECUTIVE empty reads with 50 ms sleeps —
+        // not a fixed deadline (slow ACKs like large erase keep streaming).
+        // Hard safety cap: 120 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut rdata = Vec::new();
+        let mut counter = 0;
         while std::time::Instant::now() < deadline {
             let tmp = self.cdc.read(0x10000, 200).unwrap_or_default();
-            if !tmp.is_empty() {
+            if tmp.is_empty() {
+                counter += 1;
+                if counter > 3 {
+                    break;
+                }
+            } else {
+                counter = 0;
                 rdata.extend_from_slice(&tmp);
                 if find_sub(&rdata, b"<response value").is_some() {
                     break;
                 }
             }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         rdata
     }
 
-    fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
+    /// Parse "Sector size in XML X does not match disk sector size Y" → Some(Y).
+fn parse_sector_mismatch(err: &str) -> Option<u32> {
+    let i = err.find("does not match disk sector size")?;
+    let tail = &err[i + "does not match disk sector size".len()..];
+    let num: String = tail.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+    num.parse().ok()
+}
+
+fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
         let _ = self.cdc.write(&data[..data.len().min(self.cfg.max_xml_size as usize)]);
         if skipresponse {
             return FirehoseResponse { resp: true, data: Vec::new(), attrs: Vec::new(), log: Vec::new(), error: String::new() };
@@ -113,7 +133,8 @@ impl<'a> Firehose<'a> {
         let attrs = xmlparser::getresponse(&rdata);
         let log = xmlparser::getlog(&rdata);
         let value = attr(&attrs, "value").unwrap_or("");
-        if value == "ACK" {
+        // python parity: value=="ACK" OR value=="true" = success
+        if value == "ACK" || value == "true" {
             FirehoseResponse { resp: true, data: rdata, attrs, log, error: String::new() }
         } else {
             let error = log.join("\n");
@@ -181,6 +202,13 @@ impl<'a> Firehose<'a> {
                     self.cfg.max_payload_size_to_target /= 2;
                     return self.configure();
                 }
+                // python parity (py:1084-1095): sector-size mismatch → adopt
+                // the DISK sector size and reconfigure.
+                if let Some(newss) = Self::parse_sector_mismatch(&rsp2.error) {
+                    println!("[firehose] sector size mismatch — reconfiguring with {newss}");
+                    self.cfg.sector_size = newss;
+                    return self.configure();
+                }
                 return Err(anyhow!("configure failed: {}", rsp2.error));
             }
         }
@@ -221,7 +249,8 @@ impl<'a> Firehose<'a> {
 
     pub fn cmd_nop(&mut self) -> Result<Vec<String>> {
         let data = b"<?xml version=\"1.0\" ?><data><nop /></data>";
-        let rsp = self.xmlsend(data, false);
+        // python parity (py:368): cmd_nop uses xmlsend(data, True) — skipresponse
+        let rsp = self.xmlsend(data, true);
         let mut info = Vec::new();
         let mut tmp = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -276,12 +305,22 @@ impl<'a> Firehose<'a> {
         data += &self.nand_pages_attr();
         data += "/></data>";
         let mut rsp = self.xmlsend(data.as_bytes(), self.skipresponse);
+        // python parity (py:736-737): an explicit NAK returns immediately —
+        // NO skipresponse retry. The retry exists only for an ABSENT response
+        // (get_gpt path), which we detect via resp=false with empty value.
         if !rsp.resp {
+            let value = attr(&rsp.attrs, "value").unwrap_or("");
+            if value == "NAK" {
+                if display {
+                    eprintln!("[firehose:err] {}", rsp.error);
+                }
+                return Ok(rsp);
+            }
             if display {
                 eprintln!("[firehose:err] {}", rsp.error);
             }
-            // python get_gpt: on failure retry once with skipresponse=True
-            // (loader then emits raw data without expecting a response).
+            // absent response: retry once with skipresponse=True (python
+            // get_gpt py:783-788 behaviour, user-validated on MSM8916)
             self.skipresponse = true;
             rsp = self.xmlsend(data.as_bytes(), true);
             self.skipresponse = false;
@@ -331,8 +370,11 @@ impl<'a> Firehose<'a> {
         let log = xmlparser::getlog(&wd);
         let attrs = xmlparser::getresponse(&wd);
         let value = attr(&attrs, "value").unwrap_or("");
-        // Python only fails when an explicit NAK ("value" != ACK) arrives;
-        // an absent response (data already consumed) is success.
+        // NOTE: upstream python (py:759-766) treats an absent "value" as
+        // failure, but on THIS device family the raw data path consumes the
+        // ACK into the stream and no value ever arrives — treating absence as
+        // success was user-validated on the MSM8916 (large dump works). Kept
+        // as a deliberate, documented deviation.
         if value.is_empty() || value == "ACK" {
             Ok(FirehoseResponse { resp: true, data: res_data, attrs, log, error: String::new() })
         } else {

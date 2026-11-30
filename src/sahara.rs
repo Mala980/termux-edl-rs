@@ -22,6 +22,7 @@ pub mod defs {
         pub const EXECUTE_RSP: u32 = 0xE;
         pub const EXECUTE_DATA: u32 = 0xF;
         pub const MEMORY_READ_64: u32 = 0x12;
+        pub const MEMORY_DEBUG_64: u32 = 0x10;
         pub const RESET_STATE_MACHINE_ID: u32 = 0x13;
     }
     pub mod mode {
@@ -123,7 +124,7 @@ impl<'a> Sahara<'a> {
     }
 
     fn get_rsp(&mut self) -> SaharaPkt {
-        let data = self.raw_read(0x40, 2000);
+        let data = self.raw_read(0x1000, 2000);
         if data.is_empty() {
             return SaharaPkt::Empty;
         }
@@ -284,9 +285,13 @@ impl<'a> Sahara<'a> {
         if !self.enter_command_mode(1) {
             return false;
         }
-        let serial = self.cmd_exec(defs::exec::SERIAL_NUM_READ)
-            .map(|r| u32::from_le_bytes(r[..4].try_into().unwrap_or([0; 4])))
-            .unwrap_or(0);
+        // python parity (py:205): int.from_bytes(res, "little") over the FULL
+        // payload, truncated to u32 only when longer (device normally sends 4).
+        let serial = self.cmd_exec(defs::exec::SERIAL_NUM_READ).map(|r| {
+            let mut b = [0u8; 4];
+            for (i, x) in r.iter().take(4).enumerate() { b[i] = *x; }
+            u32::from_le_bytes(b)
+        }).unwrap_or(0);
         self.info.serial = serial;
         self.info("Reading Chip Info : OK");
         self.info(&format!("- Sahara version  : {version}"));
@@ -378,6 +383,8 @@ impl<'a> Sahara<'a> {
         if self.cdc.write(&buf).is_err() {
             return false;
         }
+        // python parity (py:481): time.sleep(0.3) before checking the response
+        std::thread::sleep(std::time::Duration::from_millis(300));
         match self.get_rsp() {
             SaharaPkt::Done => true,
             SaharaPkt::EndTransfer(p) if p.image_tx_status == defs::NAK_INVALID_CMD => {

@@ -161,7 +161,7 @@ impl Transport for UsbTransport {
         let ep = self.ep_in.ok_or_else(|| anyhow!("not connected"))?;
         let h = self.dev.as_mut().unwrap();
         let mut res = Vec::with_capacity(resplen);
-        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        let timeout = Duration::from_millis(if timeout_ms == 0 { 1000 } else { timeout_ms as u64 });
         let pkt = self.maxsize;
         while res.len() < resplen {
             let want = (resplen - res.len()).min(pkt.max(512));
@@ -555,7 +555,12 @@ impl Transport for TermuxTransport {
     }
 
     fn close(&mut self) {
-        self.handle = None;
+        // Python close() parity: release_interface BEFORE libusb_close, then
+        // close(fd). (The Drop impl does the same for the non-close exit path.)
+        if let Some(h) = self.handle.take() {
+            let _ = h.release_interface(0);
+            // h dropped here -> libusb_close
+        }
         if self.fd > 0 {
             unsafe { libc::close(self.fd) };
             self.fd = 0;
@@ -575,20 +580,31 @@ impl Transport for TermuxTransport {
         }
         // Python parity (termux_usblib.py write): a failing chunk is retried
         // at most 3 times, then the write is abandoned.
-        for chunk in data.chunks(MAX_USB_BULK_BUFFER_SIZE) {
-            let mut tries = 0;
+        let mut tries = 0; // python: counter is global across the whole write (i>=3 aborts)
+        let mut rest = data;
+        while !rest.is_empty() {
+            let clen = rest.len().min(MAX_USB_BULK_BUFFER_SIZE);
+            let mut chunk = &rest[..clen];
             loop {
                 wire_log("WR>", chunk.len(), ""); // log intent BEFORE transfer so panics are visible
                 match h.write_bulk(self.ep_out, chunk, Duration::from_secs(5)) {
                     Ok(n) => {
                         wire_log("WR", n, "");
                         total += n;
+                        if n < chunk.len() {
+                            // short transfer: retry the remainder (python
+                            // retries at the same pos)
+                            chunk = &chunk[n..];
+                            continue;
+                        }
+                        rest = &rest[clen..];
                         break;
                     }
                     Err(e) => {
                         wire_log("WR-ERR", chunk.len(), &format!("{e:?}"));
                         tries += 1;
                         if tries >= 3 {
+                            // python: abandon the whole write after 3 errors
                             return Ok(total);
                         }
                     }
@@ -601,7 +617,7 @@ impl Transport for TermuxTransport {
     fn read(&mut self, resplen: usize, timeout_ms: u32) -> Result<Vec<u8>> {
         let h = self.handle.as_mut().ok_or_else(|| anyhow!("not connected"))?;
         let mut res = Vec::with_capacity(resplen);
-        let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
+        let timeout = Duration::from_millis(if timeout_ms == 0 { 1000 } else { timeout_ms as u64 });
         while res.len() < resplen {
             // 16 KB per transfer, same as python usbread (bufsize=min(resplen,16384)).
             let want = (resplen - res.len()).min(16384);
@@ -628,7 +644,9 @@ impl Transport for TermuxTransport {
                 }
                 Err(e) => {
                     wire_log("RD-ERR", want, &format!("{e:?}"));
-                    if res.is_empty() { return Err(e.into()); }
+                    // python usbread parity: on OVERFLOW and any other error
+                    // the partial data is DISCARDED (returns b"")
+                    res.clear();
                     return Ok(res);
                 }
             }
