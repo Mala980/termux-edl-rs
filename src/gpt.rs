@@ -86,7 +86,8 @@ impl Gpt {
             return false;
         }
         // python parity (gpt.py:356-358): reject unknown GPT revision
-        if rd_u32(h, 0x14) != 0x10000 {
+        // (GPT header revision field is at offset 0x08, right after signature)
+        if rd_u32(h, 0x08) != 0x10000 {
             return false;
         }
         let num_part_entries = rd_u32(h, 0x50);
