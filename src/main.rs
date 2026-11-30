@@ -602,6 +602,16 @@ fn run(args: Args) -> Result<()> {
         return Err(anyhow!("secureboot/pbl/qfp need peek support in the loader; not implemented in this Rust port yet."));
     }
 
+    // Clean-exit parity fix: leave the target in a FRESH EDL state by issuing
+    // firehose power-reset. Without it the target stays in firehose mode, the
+    // next run's device is silent, and ANY write to a silent device panics
+    // usbfs (phone reboots — wire-log proven). With it, the next run sees
+    // HELLO_REQ immediately and the whole cycle works without replugging.
+    if mode == "firehose" {
+        println!("[edl] Issuing firehose reset (target back to fresh EDL state for the next run)...");
+        let _ = fh.cmd_reset("reset");
+    }
+
     Ok(())
 }
 

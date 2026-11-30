@@ -261,6 +261,7 @@ impl Drop for TermuxTransport {
 }
 
 const USBDEVFS_RESET: u32 = 21771; // _IO('U', 11)
+const USBDEVFS_CLEAR_HALT: u32 = 1074025743; // _IOW('U', 15, unsigned int)
 
 extern "C" {
     fn ioctl(fd: i32, req: u32, arg: usize) -> i32;
@@ -390,12 +391,20 @@ impl TermuxTransport {
     /// Bus reset of the target (like physically replugging). Safe control op —
     /// never a bulk write to a silent/confused device. After this the handle is
     /// dead and the device re-enumerates (possibly under a new node).
-    fn usb_reset(&self) -> bool {
+fn usb_reset(&self) -> bool {
         if self.fd < 0 { return false; }
         wire_note("issuing USBDEVFS_RESET");
         let r = unsafe { ioctl(self.fd, USBDEVFS_RESET, 0) };
         wire_note(&format!("USBDEVFS_RESET ret {}", r));
-        r == 0
+        if r == 0 { return true; }
+        // SELinux denies bus reset without root: try CLEAR_HALT on both
+        // endpoints (EP0 control op, allowed for the device owner) —
+        // un-stalls a wedged bulk pipe without writing to it.
+        for ep in [0x01u32, 0x81u32] {
+            let cr = unsafe { ioctl(self.fd, USBDEVFS_CLEAR_HALT, &ep as *const u32 as usize) };
+            wire_note(&format!("CLEAR_HALT {ep:#x} ret {}", cr));
+        }
+        false
     }
 
     fn discover_endpoint_defaults(&mut self, vid: u16, pid: u16) {
