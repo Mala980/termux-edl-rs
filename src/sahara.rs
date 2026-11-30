@@ -187,39 +187,11 @@ impl<'a> Sahara<'a> {
     /// Initial handshake and mode detection. Returns the detected mode
     /// ("sahara" | "firehose" | "nandprg" | "error").
     pub fn connect(&mut self) -> String {
+        // EXACT parity with sahara.py connect().
         let v = self.raw_read(0xC * 4, 1000);
-        if v.len() > 1 && v[0] == 0x01 && rd_u32(&v, 0) == defs::cmd::HELLO_REQ {
-            // Parse the HELLO_REQ we already read (do not re-read the wire).
-            if v.len() >= 0x18 {
-                self.info.version = rd_u32(&v, 8);
-                self.dbg(&format!(
-                    "protocol version {}, pktsize {:#x}",
-                    self.info.version,
-                    rd_u32(&v, 16)
-                ));
-            }
-            return "sahara".into();
-        }
-        if v.windows(5).any(|w| w == b"<?xml") {
-            crate::transport::wire_note("first read: xml -> firehose");
-            return "firehose".into();
-        }
-        if !v.is_empty() && v[0] == 0x7E {
-            crate::transport::wire_note("first read: 0x7E -> nandprg");
-            return "nandprg".into();
-        }
-        crate::transport::wire_note("first read: silent, entering wait loop");
-        // Device sent NOTHING — python prints "Waiting for the device" and
-        // LOOPS until HELLO_REQ arrives; it never blind-writes a hello
-        // response to a silent device. A stale/stuck target from a previous
-        // killed run + a blind write = host usbfs panic (phone reboots).
-        for it in 0..15 {
-            crate::transport::wire_note(&format!("wait-loop iter {} begin", it));
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            crate::transport::wire_note("wait-loop post-sleep, reading");
-            let v = self.raw_read(0xC * 4, 1000);
-            crate::transport::wire_note(&format!("wait-loop iter {} read len {}", it, v.len()));
-            if v.len() > 1 && v[0] == 0x01 && rd_u32(&v, 0) == defs::cmd::HELLO_REQ {
+        if v.len() > 1 && v[0] == 0x01 {
+            let cmd = rd_u32(&v, 0);
+            if cmd == defs::cmd::HELLO_REQ {
                 if v.len() >= 0x18 {
                     self.info.version = rd_u32(&v, 8);
                     self.dbg(&format!(
@@ -230,21 +202,89 @@ impl<'a> Sahara<'a> {
                 }
                 return "sahara".into();
             }
-            // WIRE-LOG PROOF: writing a nop probe to a silent firehose target
-            // panics usbfs and the phone reboots (log: WR 42 -> silence -> death).
-            // NEVER write to a silent device. If it stays silent, bus-reset it
-            // (safe control op) and re-detect on the fresh enumeration.
-            if it == 2 {
-                if self.cdc.usb_reset() {
-                    self.err("Device was silent; USB bus reset issued — re-detecting device...");
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    return "reset".into();
-                }
+            // SAHARA_END_TRANSFER (python pkt_image_end path): treat as sahara error state
+            if cmd == defs::cmd::END_TRANSFER {
+                return "error".into();
             }
         }
-        self.err("Device is silent (no HELLO_REQ). Replug the USB cable to put it back into EDL mode, then run again.");
+        if v.windows(5).any(|w| w == b"<?xml") {
+            crate::transport::wire_note("first read: xml -> firehose");
+            return "firehose".into();
+        }
+        if !v.is_empty() && v[0] == 0x7E {
+            crate::transport::wire_note("first read: 0x7E -> nandprg");
+            return "nandprg".into();
+        }
+        // Python silent path (len<=1): blind-write hello_rsp, read 2000ms, then
+        // nop XML probe, then nandprg probe. This matches sahara.py exactly.
+        crate::transport::wire_note("silent: python parity blind hello_rsp");
+        let hello_rsp: Vec<u8> = {
+            // pack("<IIIIIIIIIIII", HELLO_RSP, 0x30, 2, 1, 0, COMMAND, 1..6)
+            let mut b = Vec::new();
+            for w in [defs::cmd::HELLO_RSP, 0x30, 2, 1, 0, defs::mode::COMMAND, 1, 2, 3, 4, 5, 6] {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            b
+        };
+        let _ = self.cdc.write(&hello_rsp);
+        let res = self.raw_read(2000, 2000);
+        if res.len() >= 4 {
+            let cmd = rd_u32(&res, 0);
+            if cmd == defs::cmd::HELLO_REQ {
+                if res.len() >= 0x18 {
+                    self.info.version = rd_u32(&res, 8);
+                }
+                return "sahara".into();
+            }
+            if cmd == defs::cmd::CMD_READY {
+                self.info("Sahara device ready (proactive handshake)");
+                self.info.version = 2;
+                return "sahara".into();
+            }
+            if cmd == defs::cmd::END_TRANSFER {
+                return "error".into();
+            }
+        }
+        if res.windows(5).any(|w| w == b"<?xml") {
+            return "firehose".into();
+        }
+        if !res.is_empty() && res[0] == 0x7E {
+            return "nandprg".into();
+        }
+        // nop XML probe (python sahara.py:160)
+        crate::transport::wire_note("python parity: nop xml probe");
+        let nop = b"<?xml version=\"1.0\" ?><data><nop /></data>";
+        let _ = self.cdc.write(nop);
+        let res = self.raw_read(2000, 1000);
+        if res.windows(5).any(|w| w == b"<?xml") {
+            return "firehose".into();
+        }
+        if !res.is_empty() && res[0] == 0x7E {
+            return "nandprg".into();
+        }
+        if rd_u32(&res, 0) == defs::cmd::END_TRANSFER {
+            return "error".into();
+        }
+        if res.is_empty() {
+            // nandprg probe (python sahara.py:172)
+            crate::transport::wire_note("python parity: nandprg probe");
+            let prg: &[u8] = &[
+                0x7E, 0x11, 0x00, 0x12, 0x00, 0xA0, 0xE3, 0x00, 0x00, 0xC1, 0xE5,
+                0x01, 0x40, 0xA0, 0xE3, 0x1E, 0xFF, 0x2F, 0xE1, 0x4B, 0xD9, 0x7E,
+            ];
+            let _ = self.cdc.write(prg);
+            let res = self.raw_read(2000, 10000);
+            if res.len() > 1 && res[1] == 0x12 {
+                return "nandprg".into();
+            }
+            if res.is_empty() {
+                self.err("Device is in Sahara error state, please reboot the device.");
+                return "error".into();
+            }
+        }
         "error".into()
     }
+
 
     fn enter_command_mode(&mut self, version_min: u32) -> bool {
         if !self.cmd_hello(defs::mode::COMMAND, version_min) {

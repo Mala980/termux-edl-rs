@@ -626,18 +626,7 @@ fn run(args: Args) -> Result<()> {
     let luns_ref = &luns;
     let dispatch_result = dispatch(&mut fh, &args, luns_ref, ss);
 
-        // Clean-exit parity fix: ALWAYS issue the firehose power-reset after the
-    // command completes (Ok OR Err) — leaving the target in a FRESH EDL state.
-    // Without it the target stays in firehose mode, the next run's device is
-    // silent, and ANY write to a silent device panics usbfs (phone reboots —
-    // wire-log proven). With it, the next run sees HELLO_REQ immediately and
-    // the whole cycle works without replugging.
-    if mode == "firehose" {
-        println!("[edl] Issuing firehose reset (target back to fresh EDL state for the next run)...");
-        let _ = fh.cmd_reset("reset");
-    }
-
-    dispatch_result
+        dispatch_result
 }
 
 fn parse_num(s: &str) -> Result<u64> {
