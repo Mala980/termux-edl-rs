@@ -525,6 +525,11 @@ pub fn wire_log(dir: &str, len: usize, res: &str) {
 }
 
 impl Transport for TermuxTransport {
+    fn usb_reset(&self) -> bool {
+        // Route to the inherent implementation (bus reset via ioctl).
+        TermuxTransport::usb_reset(self)
+    }
+
     fn connect(&mut self, vid: u16, pid: u16) -> Result<()> {
         // Discover endpoints for the already-opened handle.
         if self.handle.is_none() {
