@@ -477,7 +477,7 @@ unsafe fn receive_fd(sock_fd: i32) -> Result<i32> {
             libc::SOL_SOCKET,
             libc::SO_RCVTIMEO,
             &tv as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::timeval>() as u32,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
         );
     }
     let mut byte = [0u8; 1];
