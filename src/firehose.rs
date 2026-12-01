@@ -83,8 +83,33 @@ impl<'a> Firehose<'a> {
         }
         for line in &info {
             println!("[firehose] {line}");
-            if line.to_lowercase().contains("supported functions") {
-                self.supported_functions.push(line.clone());
+        }
+        // python parity (py:1178-1200): collect the function names that follow
+        // the "Supported Functions:" banner until "End of supported functions",
+        // and also handle the single-line "Functions: a b c" form.
+        let mut supfunc = false;
+        for line in &info {
+            let low = line.to_lowercase();
+            if supfunc && !low.contains("end of supported functions") {
+                let rs = line.replace('\n', "");
+                let rs = rs.trim();
+                let rs = rs.strip_prefix("INFO: ").unwrap_or(rs);
+                if !rs.is_empty() {
+                    self.supported_functions.push(rs.to_string());
+                }
+            }
+            if low.contains("supported functions") {
+                supfunc = true;
+                if low.contains("program") {
+                    if let Some(idx) = line.find("Functions: ") {
+                        for val in line[idx + 11..].split(' ') {
+                            if !val.is_empty() {
+                                self.supported_functions.push(val.to_string());
+                            }
+                        }
+                        supfunc = false;
+                    }
+                }
             }
         }
     }
@@ -212,17 +237,52 @@ fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
                 return Err(anyhow!("configure failed: {}", rsp2.error));
             }
         }
-        // python py:1112-1114: when the log didn't advertise functions, default
-        // to the full generic qc command set (enables the real <erase> command).
+        // python parity (py:1107-1134): only when cmd_nop yields NOTHING does
+        // python default to the full generic qc command set. If nop returns
+        // logs but no "erase" line, supported_functions stays empty and erase
+        // falls back to program-zeros (this loader NAKs real <erase> with
+        // "No storage drive number").
         if self.supported_functions.is_empty() {
-            self.supported_functions = [
-                "configure", "program", "firmwarewrite", "patch", "setbootablestoragedrive",
-                "ufs", "emmc", "power", "benchmark", "read", "getstorageinfo",
-                "getcrc16digest", "getsha256digest", "erase", "peek", "poke", "nop", "xml",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+            match self.cmd_nop() {
+                Ok(info) if info.is_empty() => {
+                    println!("[firehose] No supported functions detected, configuring qc generic commands");
+                    self.supported_functions = [
+                        "configure", "program", "firmwarewrite", "patch", "setbootablestoragedrive",
+                        "ufs", "emmc", "power", "benchmark", "read", "getstorageinfo",
+                        "getcrc16digest", "getsha256digest", "erase", "peek", "poke", "nop", "xml",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                }
+                Ok(info) => {
+                    // python parses nop logs for supported-function lines
+                    let mut supfunc = false;
+                    for line in &info {
+                        let low = line.to_lowercase();
+                        if supfunc && !low.contains("end of supported functions") {
+                            let rs = line.trim().replace('\n', "");
+                            if !rs.is_empty() {
+                                self.supported_functions.push(rs);
+                            }
+                        }
+                        if low.contains("supported functions") {
+                            supfunc = true;
+                        }
+                    }
+                }
+                Err(_) => {
+                    println!("[firehose] No supported functions detected, configuring qc generic commands");
+                    self.supported_functions = [
+                        "configure", "program", "firmwarewrite", "patch", "setbootablestoragedrive",
+                        "ufs", "emmc", "power", "benchmark", "read", "getstorageinfo",
+                        "getcrc16digest", "getsha256digest", "erase", "peek", "poke", "nop", "xml",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                }
+            }
         }
         println!("[firehose] TargetName={}", self.cfg.target_name);
         println!("[firehose] MemoryName={}", self.cfg.memory_name);
