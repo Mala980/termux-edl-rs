@@ -109,10 +109,12 @@ fn e2e_sahara_handshake_and_cmd_info() {
     assert_eq!(mode, "sahara", "mode detection must recognise HELLO_REQ");
 
     // cmd_info exercises enter_command_mode + 3 cmd_exec round-trips.
+    // python parity: with NO loader in the db, cmd_info returns false and
+    // does NOT modeswitch (device left in command mode).
     let loaderdb = termux_edl_rs::loader_db::LoaderDb::default();
     assert!(
-        s.cmd_info(2, &loaderdb),
-        "cmd_info must complete the full command-mode exchange"
+        !s.cmd_info(2, &loaderdb),
+        "cmd_info returns false when no loader is available (python parity)"
     );
     assert_eq!(s.info.serial, 0xDEADBEEF, "serial read back over the wire");
     assert!(

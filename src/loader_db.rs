@@ -75,6 +75,16 @@ impl LoaderDb {
                 return lookup(mt, pkhash);
             }
         }
+        // python sahara.py:356-365/441-448: fallback search by pkhash prefix
+        // across ALL hwids (device hwid mismatch but pkhash known).
+        if let Some(pk) = pkhash {
+            let pfx = &pk[..pk.len().min(16)];
+            for (_, mt) in &self.db {
+                if mt.iter().any(|(k, _)| k.starts_with(pfx)) {
+                    return lookup(mt, pkhash);
+                }
+            }
+        }
         None
     }
 }
@@ -100,9 +110,8 @@ fn convert_msmid(msmid: &str) -> Vec<String> {
             }
         }
     }
-    if out.is_empty() {
-        out.push(msmid.to_string());
-    }
+    // python parity (loader_db.py:75-89): unmapped msmid -> EMPTY list
+    // (such a filename never enters the db).
     out
 }
 
@@ -119,8 +128,11 @@ mod tests {
 
     #[test]
     fn test_convert_msmid_soc() {
-        // 0x6006 >> 16 = 0x6006 (sc8180x) etc.; a non-e1 id should map through soc table or fall back.
+        // python parity (loader_db.py:75-89): unmapped msmid -> EMPTY list.
         let r = convert_msmid("04a000");
-        assert!(!r.is_empty());
+        assert!(r.is_empty());
+        // mapped id still resolves (e.g. msm8916 family).
+        let r2 = convert_msmid("009600e1");
+        assert!(!r2.is_empty());
     }
 }

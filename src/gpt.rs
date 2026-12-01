@@ -27,6 +27,7 @@ pub struct PartitionEntry {
     pub flags: u64,
     pub name: String,
     pub entryoffset: u64,
+    pub ptype: String,
 }
 
 pub struct Gpt {
@@ -130,6 +131,12 @@ impl Gpt {
             if type_guid == 0 {
                 continue;
             }
+            // python: pa.type = efi_type(type).name, fallback hex(type)
+            let ptype = if efi_type_name(type_guid) == "EFI_UNUSED" {
+                format!("{type_guid:#x}")
+            } else {
+                efi_type_name(type_guid)
+            };
             let pa = PartitionEntry {
                 unique,
                 sector: first_lba,
@@ -137,8 +144,8 @@ impl Gpt {
                 flags,
                 name: name.clone(),
                 entryoffset: (part_entry_start_lba as u64 * sectorsize as u64) + (idx as u64 * esz as u64),
+                ptype,
             };
-            let _ = efi_type_name(type_guid);
             self.partentries.insert(name, pa);
         }
         if let Some(hdr) = &self.header {
@@ -159,12 +166,13 @@ impl Gpt {
             let active = ((partition.flags >> (AB_FLAG_OFFSET * 8)) & 0xFF) & AB_PARTITION_ATTR_SLOT_ACTIVE
                 == AB_PARTITION_ATTR_SLOT_ACTIVE;
             mstr += &format!(
-                "{:<20} Offset 0x{:016x}, Length 0x{:016x}, Flags 0x{:016x}, UUID {}, Active {}\n",
+                "{:<20} Offset 0x{:016x}, Length 0x{:016x}, Flags 0x{:016x}, UUID {}, Type {}, Active {}\n",
                 format!("{partitionname}:"),
                 partition.sector * self.sectorsize as u64,
                 partition.sectors * self.sectorsize as u64,
                 partition.flags,
                 partition.unique,
+                partition.ptype,
                 active
             );
         }

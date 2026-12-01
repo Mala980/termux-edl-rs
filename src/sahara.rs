@@ -148,11 +148,19 @@ impl<'a> Sahara<'a> {
             defs::cmd::CMD_READY => SaharaPkt::CmdReady,
             defs::cmd::RESET_RSP => SaharaPkt::ResetRsp,
             defs::cmd::MEMORY_READ_64 if data.len() >= 0x18 => {
+                // python py:83-85: 0x12 = SAHARA_64BIT_MEMORY_READ_DATA -> pkt_read_data_64
+                // (image_id/data_offset/data_len as 64-bit). Previously mis-mapped as MemoryDebug.
                 self.info.bit64 = true;
-                SaharaPkt::MemoryDebug {
-                    table_addr: u64::from_le_bytes(data[8..16].try_into().unwrap()),
-                    table_len: u64::from_le_bytes(data[16..24].try_into().unwrap()),
-                }
+                let data_len = if data.len() >= 0x20 {
+                    u64::from_le_bytes(data[24..32].try_into().unwrap())
+                } else {
+                    rd_u32(&data, 16) as u64
+                };
+                SaharaPkt::ReadData(ReadDataPkt {
+                    image_id: u64::from_le_bytes(data[8..16].try_into().unwrap()),
+                    data_offset: u64::from_le_bytes(data[16..24].try_into().unwrap()),
+                    data_len,
+                })
             }
             defs::cmd::READ_DATA if data.len() >= 0x14 => {
                 self.info.bit64 = false;
@@ -202,9 +210,9 @@ impl<'a> Sahara<'a> {
                 }
                 return "sahara".into();
             }
-            // SAHARA_END_TRANSFER (python pkt_image_end path): treat as sahara error state
+            // python py:128-130: END_TRANSFER -> {"mode": "sahara"} (error state handled by caller)
             if cmd == defs::cmd::END_TRANSFER {
-                return "error".into();
+                return "sahara".into();
             }
         }
         if v.windows(5).any(|w| w == b"<?xml") {
@@ -262,8 +270,9 @@ impl<'a> Sahara<'a> {
         if !res.is_empty() && res[0] == 0x7E {
             return "nandprg".into();
         }
-        if rd_u32(&res, 0) == defs::cmd::END_TRANSFER {
-            return "error".into();
+        // python py:168-170: END_TRANSFER -> mode sahara
+        if !res.is_empty() && rd_u32(&res, 0) == defs::cmd::END_TRANSFER {
+            return "sahara".into();
         }
         if res.is_empty() {
             // nandprg probe (python sahara.py:172)
@@ -337,24 +346,25 @@ impl<'a> Sahara<'a> {
         self.info(&format!("- Sahara version  : {version}"));
         self.info(&format!("- Chip Serial Number : {serial:08x}"));
 
-        let pkhash = self.cmd_exec(defs::exec::OEM_PK_HASH_READ).map(|r| {
-            // Deduplicate like cmdexec_get_pkhash: if the first 4 bytes repeat,
-            // cut at the second occurrence (device may echo the cert table).
-            let mut bytes = r.clone();
-            if bytes.len() > 4 {
-                let head = &bytes[0..4];
-                if let Some(idx) = bytes[4..]
-                    .windows(4)
-                    .position(|w| w == head)
-                {
-                    bytes.truncate(4 + idx);
-                }
-            }
-            bytes.hex()
-        });
         if version < 3 {
             let hwid = self.cmd_exec(defs::exec::MSM_HW_ID_READ)
                 .map(|r| u64::from_le_bytes(r[..8].try_into().unwrap_or([0; 8])));
+            // python order (py:285-289): serial -> hwid -> pkhash
+            let pkhash = self.cmd_exec(defs::exec::OEM_PK_HASH_READ).map(|r| {
+                // Deduplicate like cmdexec_get_pkhash: if the first 4 bytes repeat,
+                // cut at the second occurrence (device may echo the cert table).
+                let mut bytes = r.clone();
+                if bytes.len() > 4 {
+                    let head = &bytes[0..4];
+                    if let Some(idx) = bytes[4..]
+                        .windows(4)
+                        .position(|w| w == head)
+                    {
+                        bytes.truncate(4 + idx);
+                    }
+                }
+                bytes.hex()
+            });
             if let Some(hwid) = hwid {
                 let hwidstr = format!("{hwid:016x}");
                 let msm_id = u32::from_str_radix(&hwidstr[2..8], 16).unwrap_or(0);
@@ -385,6 +395,9 @@ impl<'a> Sahara<'a> {
                     }
                 }
             }
+            if let Some(pk) = pkhash {
+                self.info.pkhash = Some(pk);
+            }
         } else {
             // V3 extended chip info (cmd 0x0A).
             if let Some(res) = self.cmd_exec(defs::exec::READ_CHIP_ID_V3) {
@@ -403,16 +416,32 @@ impl<'a> Sahara<'a> {
                     self.info.hwid = Some(u64::from_str_radix(&hwidstr, 16).unwrap_or(0));
                     self.info(&format!("- MSM HWID : 0x{msm_id:06x} | model_id:{model_id:04x} | oem_id:{oem_id:04x}"));
                     if self.programmer.is_none() {
-                        self.programmer = loaderdb.find_loader(&hwidstr, pkhash.as_deref());
+                        self.programmer = loaderdb.find_loader(&hwidstr, self.info.pkhash.as_deref());
                     }
                 }
+            }
+            // python fires OEM_PK_HASH_READ in the v3 flow too (py:386+)
+            let pkhash = self.cmd_exec(defs::exec::OEM_PK_HASH_READ).map(|r| {
+                let mut bytes = r.clone();
+                if bytes.len() > 4 {
+                    let head = &bytes[0..4];
+                    if let Some(idx) = bytes[4..].windows(4).position(|w| w == head) {
+                        bytes.truncate(4 + idx);
+                    }
+                }
+                bytes.hex()
+            });
+            if let Some(pk) = pkhash {
+                self.info.pkhash = Some(pk);
             }
             if self.programmer.is_none() {
                 self.info("No autodetection of loader possible with sahara version 3, please use --loader option.");
             }
         }
-        if let Some(pk) = pkhash {
-            self.info.pkhash = Some(pk);
+        // python py:353-378: when no loader could be determined, return False
+        // WITHOUT a modeswitch (device must not be left in COMMAND mode).
+        if self.programmer.is_none() {
+            return false;
         }
         self.cmd_modeswitch(defs::mode::COMMAND);
         true
@@ -423,9 +452,10 @@ impl<'a> Sahara<'a> {
         if self.cdc.write(&buf).is_err() {
             return false;
         }
-        // python parity (py:481): time.sleep(0.3) before checking the response
+        // python parity (py:479-480): get_rsp FIRST, then time.sleep(0.3)
+        let rsp = self.get_rsp();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        match self.get_rsp() {
+        match rsp {
             SaharaPkt::Done => true,
             SaharaPkt::EndTransfer(p) if p.image_tx_status == defs::NAK_INVALID_CMD => {
                 self.err("Invalid Transfer command received.");

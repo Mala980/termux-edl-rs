@@ -434,8 +434,12 @@ fn usb_reset(&self) -> bool {
             }
             if ep_out.is_some() && ep_in.is_some() { break; }
         }
-        if let Some(o) = ep_out { self.ep_out = o; }
-        if let Some(i) = ep_in { self.ep_in = i; }
+        // python parity: termux_usblib's EP discovery is broken upstream (scans
+        // interface descriptors as endpoints) and in practice ALWAYS falls back
+        // to EP_IN=0x81 / EP_OUT=0x01. Force those defaults so the wire is
+        // identical; discovered values are kept only for the max-packet size.
+        self.ep_out = 0x01;
+        self.ep_in = 0x81;
         self.maxsize = maxsize as usize;
         let _ = vid; let _ = pid;
     }
@@ -464,6 +468,18 @@ fn serde_json_fallback(txt: &str) -> Result<Vec<String>> {
 }
 
 unsafe fn receive_fd(sock_fd: i32) -> Result<i32> {
+    // python parity (py:290): 60 s timeout on the fd receive so a pending
+    // Android permission dialog (or dead helper) can't hang us forever.
+    let tv = libc::timeval { tv_sec: 60, tv_usec: 0 };
+    unsafe {
+        libc::setsockopt(
+            sock_fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as u32,
+        );
+    }
     let mut byte = [0u8; 1];
     let mut iov = IOVec { iov_base: byte.as_mut_ptr(), iov_len: 1 };
     let mut cmsg_buf = [0u8; 64]; // cmsghdr + int fd
@@ -549,6 +565,11 @@ impl Transport for TermuxTransport {
         // termux backend detaches a kernel driver only if one is ACTIVE
         // before claiming; never use the blanket auto-detach ioctl.
         if let Some(h) = &mut self.handle {
+            // python _claim_interface (py:546-557): detach kernel driver only
+            // if one is ACTIVE, then claim. Non-fatal either way.
+            if h.kernel_driver_active(0) == Ok(true) {
+                let _ = h.detach_kernel_driver(0);
+            }
             let _ = h.claim_interface(0);
         }
         Ok(())
@@ -563,7 +584,7 @@ impl Transport for TermuxTransport {
         }
         if self.fd > 0 {
             unsafe { libc::close(self.fd) };
-            self.fd = 0;
+            self.fd = -1; // sentinel: prevents Drop from double-closing (and fd 0 = stdin!)
         }
     }
 
