@@ -15,6 +15,10 @@ use std::path::Path;
 pub struct XmlElem {
     pub tag: String,
     pub attrs: Vec<(String, String)>,
+    /// Whitespace/text that follows the element in the source file. python
+    /// parity: ElementTree.tostring(elem) appends elem.tail, so the wire bytes
+    /// of a qfil <patch> command keep the source-file trailing whitespace.
+    pub tail: String,
 }
 
 impl XmlElem {
@@ -70,7 +74,14 @@ pub fn parse_elements(text: &str, tag: &str) -> Vec<XmlElem> {
             break;
         }
         let body = &text[after..i];
-        out.push(XmlElem { tag: tag.to_string(), attrs: parse_attrs(body) });
+        // tail = text between '>' and the next '<' (matches ET.iterparse elem.tail)
+        let rest = &text[i + 1..];
+        let tail_end = rest.find('<').unwrap_or(rest.len());
+        out.push(XmlElem {
+            tag: tag.to_string(),
+            attrs: parse_attrs(body),
+            tail: rest[..tail_end].to_string(),
+        });
         pos = i + 1;
     }
     out
@@ -337,12 +348,14 @@ where
                 file, start_sector, size_in_bytes
             );
             // python parity: ElementTree.tostring(elem) -> re-serialise the
-            // <patch ... /> element with its original attribute order.
+            // <patch ... /> element with its original attribute order, plus the
+            // element tail (source-file whitespace after "/>").
             let mut content = format!("<{}", elem.tag);
             for (k, v) in &elem.attrs {
                 content.push_str(&format!(" {}=\"{}\"", k, v));
             }
             content.push_str(" />");
+            content.push_str(&elem.tail);
             let cmd = format!("<?xml version=\"1.0\" ?><data>\n {} </data>", content);
             println!("{cmd}");
             if !fh.send_patch(&cmd)? {

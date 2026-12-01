@@ -123,7 +123,7 @@ fn test_qfil_run_end_to_end() {
     let patches = host.patches.borrow();
     assert_eq!(patches.len(), 1); // only filename="DISK"
     assert!(patches[0].contains(" <patch SECTOR_SIZE_IN_BYTES=\"512\" filename=\"DISK\""));
-    assert!(patches[0].contains("start_sector=\"1\" size_in_bytes=\"512\" /> </data>"));
+    assert!(patches[0].contains("start_sector=\"1\" size_in_bytes=\"512\" />\n  </data>"));
 
     // find_bootable_partition: sbl1 found -> bootable=0
     assert_eq!(*host.bootable.borrow(), Some(0));
