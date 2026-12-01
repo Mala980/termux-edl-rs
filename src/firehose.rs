@@ -149,7 +149,7 @@ fn parse_sector_mismatch(err: &str) -> Option<u32> {
     num.parse().ok()
 }
 
-fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
+pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
         let _ = self.cdc.write(&data[..data.len().min(self.cfg.max_xml_size as usize)]);
         if skipresponse {
             return FirehoseResponse { resp: true, data: Vec::new(), attrs: Vec::new(), log: Vec::new(), error: String::new() };
@@ -355,6 +355,22 @@ fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
             eprintln!("[firehose:err] Reset failed: {}", val.error);
         }
         val.resp
+    }
+
+    /// python parity (py:403-411): cmd_setbootablestoragedrive
+    pub fn cmd_setbootablestoragedrive(&mut self, partition_number: u32) -> bool {
+        let data = format!(
+            "<?xml version=\"1.0\" ?><data>\n<setbootablestoragedrive value=\"{}\" /></data>",
+            partition_number
+        );
+        let val = self.xmlsend(data.as_bytes(), false);
+        if val.resp {
+            println!("[firehose] Setbootablestoragedrive succeeded.");
+            true
+        } else {
+            eprintln!("[firehose] Setbootablestoragedrive failed: {}", val.error);
+            false
+        }
     }
 
     pub fn cmd_read_buffer(

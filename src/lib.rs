@@ -4,6 +4,7 @@ pub mod firehose;
 pub mod gpt;
 pub mod hdlc;
 pub mod loader_db;
+pub mod qfil;
 pub mod sahara;
 pub mod streaming;
 pub mod transport;

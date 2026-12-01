@@ -4,7 +4,7 @@
 
 
 use anyhow::{anyhow, Result};
-use termux_edl_rs::{firehose, gpt, loader_db, sahara, transport};
+use termux_edl_rs::{firehose, gpt, loader_db, qfil, sahara, transport};
 use clap::Parser as ClapParser;
 use transport::{SerialTransport, TermuxTransport, Transport, UsbTransport};
 
@@ -48,6 +48,9 @@ struct Args {
     /// Erase sectors: <start_sector> <sectors>
     #[arg(long, num_args = 2)]
     es: Option<Vec<String>>,
+    /// QFIL raw programming: <rawprogram[,rawprogram2...]> <patch[,patch2...]> <imagedir>
+    #[arg(long, num_args = 3)]
+    qfil: Option<Vec<String>>,
     /// Read crypto footer
     #[arg(long)]
     footer: Option<String>,
@@ -158,6 +161,7 @@ fn main() -> Result<()> {
         || args.ws.is_some()
         || args.e.is_some()
         || args.es.is_some()
+        || args.qfil.is_some()
         || args.footer.is_some()
         || args.nop
         || args.reset.is_some()
@@ -474,6 +478,19 @@ fn dispatch<'a>(
             return Ok(());
         }
     
+        if let Some(parts) = &args.qfil {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            let (rawprogram, patch, imagedir) = (parts[0].clone(), parts[1].clone(), parts[2].clone());
+            let ok = qfil::run(fh, &rawprogram, &patch, &imagedir, ss)?;
+            if !ok {
+                return Err(anyhow!("qfil: one or more operations failed"));
+            }
+            return Ok(());
+        }
+
         if let Some(partition) = &args.e {
             if args.skipwrite {
                 eprintln!("[edl] --skipwrite set: refusing to write.");
