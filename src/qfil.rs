@@ -215,12 +215,17 @@ fn eval_arith(s: &str) -> Result<u64> {
             i += 1;
         }
     }
-    let mut total = terms[0];
+    let mut total: i128 = terms[0] as i128;
     for (idx, op) in ops.iter().enumerate() {
-        let v = terms[idx + 1];
-        total = if *op == b'-' { total.saturating_sub(v) } else { total + v };
+        let v = terms[idx + 1] as i128;
+        total = if *op == b'-' { total - v } else { total + v };
+        // python eval() allows negatives and int(start_sector) then fails in
+        // cmd_program; saturating to 0 here would silently write to sector 0.
+        if total < 0 {
+            anyhow::bail!("start_sector expression evaluates to a negative value ({total}) — refused");
+        }
     }
-    Ok(total)
+    Ok(total as u64)
 }
 
 /// python parity (py:141-154): the bootloader partition of a rawprogram set.

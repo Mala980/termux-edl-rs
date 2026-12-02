@@ -147,15 +147,11 @@ impl<'a> Sahara<'a> {
             defs::cmd::DONE_RSP => SaharaPkt::Done,
             defs::cmd::CMD_READY => SaharaPkt::CmdReady,
             defs::cmd::RESET_RSP => SaharaPkt::ResetRsp,
-            defs::cmd::MEMORY_READ_64 if data.len() >= 0x18 => {
+            defs::cmd::MEMORY_READ_64 if data.len() >= 0x20 => {
                 // python py:83-85: 0x12 = SAHARA_64BIT_MEMORY_READ_DATA -> pkt_read_data_64
                 // (image_id/data_offset/data_len as 64-bit). Previously mis-mapped as MemoryDebug.
                 self.info.bit64 = true;
-                let data_len = if data.len() >= 0x20 {
-                    u64::from_le_bytes(data[24..32].try_into().unwrap())
-                } else {
-                    rd_u32(&data, 16) as u64
-                };
+                let data_len = u64::from_le_bytes(data[24..32].try_into().unwrap());
                 SaharaPkt::ReadData(ReadDataPkt {
                     image_id: u64::from_le_bytes(data[8..16].try_into().unwrap()),
                     data_offset: u64::from_le_bytes(data[16..24].try_into().unwrap()),
@@ -400,6 +396,21 @@ impl<'a> Sahara<'a> {
             }
         } else {
             // V3 extended chip info (cmd 0x0A).
+            // python parity sahara.py:380-452: cmdexec_get_pkhash() runs FIRST,
+            // then chip-id 0x0A, then the loader lookup uses that pkhash.
+            let pkhash = self.cmd_exec(defs::exec::OEM_PK_HASH_READ).map(|r| {
+                let mut bytes = r.clone();
+                if bytes.len() > 4 {
+                    let head = &bytes[0..4];
+                    if let Some(idx) = bytes[4..].windows(4).position(|w| w == head) {
+                        bytes.truncate(4 + idx);
+                    }
+                }
+                bytes.hex()
+            });
+            if let Some(pk) = pkhash {
+                self.info.pkhash = Some(pk);
+            }
             if let Some(res) = self.cmd_exec(defs::exec::READ_CHIP_ID_V3) {
                 if res.len() >= 44 {
                     let msm_id = u32::from_le_bytes(res[36..40].try_into().unwrap());
@@ -420,20 +431,7 @@ impl<'a> Sahara<'a> {
                     }
                 }
             }
-            // python fires OEM_PK_HASH_READ in the v3 flow too (py:386+)
-            let pkhash = self.cmd_exec(defs::exec::OEM_PK_HASH_READ).map(|r| {
-                let mut bytes = r.clone();
-                if bytes.len() > 4 {
-                    let head = &bytes[0..4];
-                    if let Some(idx) = bytes[4..].windows(4).position(|w| w == head) {
-                        bytes.truncate(4 + idx);
-                    }
-                }
-                bytes.hex()
-            });
-            if let Some(pk) = pkhash {
-                self.info.pkhash = Some(pk);
-            }
+            // pkhash already read above (python order py:381 → py:386).
             if self.programmer.is_none() {
                 self.info("No autodetection of loader possible with sahara version 3, please use --loader option.");
             }
@@ -491,9 +489,14 @@ impl<'a> Sahara<'a> {
             match self.get_rsp() {
                 SaharaPkt::XmlFirehose => return Ok("firehose".into()),
                 SaharaPkt::ReadData(pkt) => {
-                    self.info.bit64 = false;
+                    // python parity sahara.py:699-705: keep the bit64 flag set
+                    // by get_rsp() for cmd 0x12, print per-mode message.
                     if loop_count == 0 {
-                        self.info("32-Bit mode detected.");
+                        if self.info.bit64 {
+                            self.info("64-Bit mode detected.");
+                        } else {
+                            self.info("32-Bit mode detected.");
+                        }
                     }
                     let mut img_id = pkt.image_id;
                     if img_id == 0x7 {

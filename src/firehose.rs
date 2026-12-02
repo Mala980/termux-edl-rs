@@ -187,9 +187,15 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
         let rdata = self.read_until_response(4000);
         let attrs = xmlparser::getresponse(&rdata);
         let log = xmlparser::getlog(&rdata);
-        let value = attr(&attrs, "value").unwrap_or("");
-        // python parity: value=="ACK" OR value=="true" = success
-        if value == "ACK" || value == "true" {
+        let value = attr(&attrs, "value");
+        // python parity firehose.py:232-241 getstatus(): ACK/true = success;
+        // MISSING "value" attribute = success (python returns True). Empty
+        // value="" is an explicit non-ACK and stays a failure.
+        let resp = match value {
+            None => true,
+            Some(v) => v == "ACK" || v == "true",
+        };
+        if resp {
             FirehoseResponse { resp: true, data: rdata, attrs, log, error: String::new() }
         } else {
             let error = log.join("\n");
@@ -823,6 +829,16 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
             }
         }
         if contains_any(&addrinfo, &[b"address"]) && contains_any(&addrinfo, &[b"can't", b"can\\'t"]) {
+            // python parity py:1721-1725: drain until NAK/ACK before failing,
+            // so the host/target stream stays in sync for the next command.
+            let mut tmp: Vec<u8> = Vec::new();
+            for _ in 0..100 {
+                let c = self.cdc.read(0x10000, 1000).unwrap_or_default();
+                if c.is_empty() || contains_any(&c, &[b"NAK", b"ACK"]) {
+                    break;
+                }
+                tmp.extend_from_slice(&c);
+            }
             anyhow::bail!("Peek failed: {}", String::from_utf8_lossy(&addrinfo));
         }
         let mut wf = match filename {
@@ -831,6 +847,7 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
         };
         let mut out: Vec<u8> = Vec::new();
         let mut dataread = 0usize;
+        let mut tmp_last: Vec<u8> = Vec::new();
         loop {
             let mut received = self.cdc.read(0x10000, 1000).unwrap_or_default();
             if received.is_empty() {
@@ -846,6 +863,7 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
                 tmp.extend_from_slice(&c);
                 received.extend_from_slice(&c);
             }
+            tmp_last = tmp.clone();
             if contains_any(&tmp, &[b"<response", b"ERROR"]) {
                 break;
             }
@@ -870,11 +888,18 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
             }
         }
         if !filename.is_empty() {
-            if dataread != size_in_bytes as usize {
-                println!("[firehose] Warning: {dataread} bytes received, but expecting {size_in_bytes}!");
-            }
-            if info {
-                println!("[firehose] Bytes from {address:#x}, bytes read {dataread:#x}, written to {filename}.");
+            // python parity py:1747-1757: verify the final ACK; without it the
+            // peek-to-file is a failure even if bytes arrived.
+            let acked = contains_any(&tmp_last, &[b"<response"]) && contains_any(&tmp_last, &[b"ACK"]);
+            if acked || tmp_last.is_empty() {
+                if tmp_last.is_empty() {
+                    println!("[firehose] Warning: {dataread} bytes received, but expecting {size_in_bytes}!");
+                }
+                if info {
+                    println!("[firehose] Bytes from {address:#x}, bytes read {dataread:#x}, written to {filename}.");
+                }
+            } else {
+                anyhow::bail!("Peek failed: {}", String::from_utf8_lossy(&addrinfo));
             }
         }
         Ok(out)
@@ -930,6 +955,15 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
                 }
             }
             if contains_any(&addrinfo, &[b"address"]) && contains_any(&addrinfo, &[b"can't"]) {
+                // python parity py:1649-1654: drain until NAK/ACK before failing.
+                let mut drain: Vec<u8> = Vec::new();
+                for _ in 0..100 {
+                    let c = self.cdc.read(0x10000, 1000).unwrap_or_default();
+                    if c.is_empty() || contains_any(&c, &[b"NAK", b"ACK"]) {
+                        break;
+                    }
+                    drain.extend_from_slice(&c);
+                }
                 eprintln!("[firehose:err] Poke failed: {}", String::from_utf8_lossy(&addrinfo));
                 return Ok(false);
             }

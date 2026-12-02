@@ -108,6 +108,9 @@ struct Args {
     /// Send firehose reset command (reset|off|edl)
     #[arg(long)]
     reset: Option<Option<String>>,
+    /// Resetmode for reset (poweroff, reset, edl, etc.) — python --resetmode
+    #[arg(long)]
+    resetmode: Option<String>,
     /// Print secureboot fields
     #[arg(long)]
     secureboot: bool,
@@ -135,12 +138,12 @@ struct Args {
     /// Use specific EDL loader, disable autodetection
     #[arg(long)]
     loader: Option<String>,
-    /// Set usb vendor id used for EDL
-    #[arg(long, default_value_t = 0xFFFF)]
-    vid: u16,
-    /// Set usb product id used for EDL
-    #[arg(long, default_value_t = 0xFFFF)]
-    pid: u16,
+    /// Set usb vendor id used for EDL (hex like 05c6 or 0x05c6, decimal ok)
+    #[arg(long, default_value = "ffff")]
+    vid: String,
+    /// Set usb product id used for EDL (hex like 9008 or 0x9008, decimal ok)
+    #[arg(long, default_value = "ffff")]
+    pid: String,
     /// Set lun to read/write from (UFS only)
     #[arg(long)]
     lun: Option<u32>,
@@ -340,6 +343,7 @@ fn main() -> Result<()> {
         || args.rawxml.is_some()
         || args.nop
         || args.reset.is_some()
+        || args.resetmode.is_some()
         || args.secureboot
         || args.pbl.is_some()
         || args.qfp.is_some()
@@ -419,9 +423,17 @@ trait DeviceDescriptor {
     fn device_descriptor(&self) -> Result<rusb::DeviceDescriptor>;
 }
 
+fn parse_vid_pid_hex(s: &str) -> Result<u16> {
+    let t = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    // python does int(x, 16) — always hex, so "05c6" is hex.
+    u16::from_str_radix(t, 16).map_err(|e| anyhow!("invalid hex id '{s}': {e}"))
+}
+
 fn resolve_vid_pid(args: &Args) -> (u16, u16) {
-    if args.vid != 0xFFFF && args.pid != 0xFFFF {
-        return (args.vid, args.pid);
+    let vid = parse_vid_pid_hex(&args.vid).unwrap_or(0xFFFF);
+    let pid = parse_vid_pid_hex(&args.pid).unwrap_or(0xFFFF);
+    if vid != 0xFFFF && pid != 0xFFFF {
+        return (vid, pid);
     }
     let devs = UsbTransport::list_devices();
     if let Some(&d) = devs.first() {
@@ -448,8 +460,14 @@ fn dispatch<'a>(
             return Ok(());
         }
     
-        if let Some(mode_r) = &args.reset {
-            let mode = mode_r.clone().unwrap_or_else(|| "reset".into());
+        if args.resetmode.is_some() || args.reset.is_some() {
+            // python parity firehose_client.py:629-631: `reset --resetmode=<mode>`;
+            // `reset` alone defaults to "reset".
+            let mode = args
+                .resetmode
+                .clone()
+                .or_else(|| args.reset.clone().flatten())
+                .unwrap_or_else(|| "reset".into());
             fh.cmd_reset(&mode);
             return Ok(());
         }
@@ -731,16 +749,36 @@ fn dispatch<'a>(
         }
     
         if let Some(filename) = &args.footer {
+            // python parity (firehose_client.py:477-508): scan known footer
+            // partitions, read the LAST (0x4000/sector_size) sectors of that
+            // partition, accept when the first dword & 0xFFFFFFF0 == 0xD0B5B1C0.
+            let footer_sectors = (0x4000u64 / ss as u64).max(1);
+            let pnames = ["userdata2", "metadata", "userdata", "reserved1", "reserved2", "reserved3"];
             for lun in luns {
-                // crypto footer lives in the last sectors; read the tail of the disk
-                if let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? {
-                    let end = g.totalsectors;
-                    let start = end.saturating_sub(16);
-                    fh.cmd_read(*lun, start, 16, filename, true)?;
-                    println!("Dumped footer area to {filename}");
+                let Some((_, g)) = fh.get_gpt(*lun, Some(ss))? else { break };
+                let mut matched = false;
+                for pname in pnames {
+                    let Some(p) = g.partentries.get(pname) else { continue };
+                    matched = true;
+                    println!("[edl] Detected partition: {pname}");
+                    let start = p.sector + (p.sectors.saturating_sub(footer_sectors));
+                    let rsp = fh.cmd_read_buffer(*lun as u32, start, footer_sectors, true)?;
+                    if rsp.data.len() < 4 {
+                        continue;
+                    }
+                    let val = u32::from_le_bytes([rsp.data[0], rsp.data[1], rsp.data[2], rsp.data[3]]);
+                    if (val & 0xFFFFFFF0) == 0xD0B5B1C0 {
+                        std::fs::write(filename, &rsp.data)?;
+                        println!("[edl] Dumped footer from {pname} as {filename}.");
+                        return Ok(());
+                    }
+                }
+                if !matched {
+                    println!("[edl] No footer partition found on lun {lun}");
                 }
             }
-            return Ok(());
+            eprintln!("[edl] Error: Couldn't detect footer partition.");
+            std::process::exit(1);
         }
     
         if let Some(parts) = &args.ep {

@@ -221,8 +221,10 @@ impl Transport for MockFirehose {
         std::mem::swap(&mut q, &mut self.queue);
         self.queue = q;
         if self.last_cmd.contains("<configure") && req > 8192 {
+            // Real loaders NAK with value="NAK" + a log line (python xmlsend
+            // treats a frame with NO value attribute as success per getstatus).
             self.queue.push_back(
-                b"<?xml version=\"1.0\"?><data><log value=\"Host's payload to target size is too large logbuf@0x1 fh@0x2\"/></data>".to_vec(),
+                b"<?xml version=\"1.0\"?><data><log value=\"Host's payload to target size is too large logbuf@0x1 fh@0x2\"/><response value=\"NAK\"/></data>".to_vec(),
             );
         } else if self.last_cmd.contains("<read") {
             self.queue.push_back(vec![0u8; 512]); // raw sector data first
