@@ -623,7 +623,28 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
             );
         }
         let has_erase = self.supported_functions.iter().any(|f| f.eq_ignore_ascii_case("erase"));
-        let cmd = if has_erase { "erase" } else { "program" };
+        if has_erase {
+            let mut data = format!(
+                "<?xml version=\"1.0\" ?><data><erase SECTOR_SIZE_IN_BYTES=\"{}\" num_partition_sectors=\"{}\" \
+                 physical_partition_number=\"{}\" start_sector=\"{}\"",
+                self.cfg.sector_size, num_partition_sectors, physical_partition_number, start_sector
+            );
+            data += &self.nand_pages_attr();
+            data += " /></data>";
+            let rsp = self.xmlsend(data.as_bytes(), self.skipresponse);
+            if rsp.resp {
+                return Ok(true);
+            }
+            // Loader refused the native <erase> (e.g. "No storage drive
+            // number" on fhprg_peek loaders). Python's no-erase path is
+            // program-zeros; fall back to it instead of failing.
+            eprintln!(
+                "[firehose] Native <erase> refused ({}), falling back to program-zeros erase",
+                rsp.error
+            );
+            self.supported_functions.retain(|f| !f.eq_ignore_ascii_case("erase"));
+        }
+        let cmd = "program";
         let mut data = format!(
             "<?xml version=\"1.0\" ?><data><{cmd} SECTOR_SIZE_IN_BYTES=\"{}\" num_partition_sectors=\"{}\" \
              physical_partition_number=\"{}\" start_sector=\"{}\"",
@@ -635,9 +656,6 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
         if !rsp.resp {
             eprintln!("[firehose:err] {}", rsp.error);
             return Ok(false);
-        }
-        if has_erase {
-            return Ok(true);
         }
         // Write zeros over the range (program-based erase).
         let empty = vec![0u8; self.cfg.max_payload_size_to_target as usize];
