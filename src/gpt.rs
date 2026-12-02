@@ -18,6 +18,10 @@ pub struct GptHeader {
     pub num_part_entries: u32,
     pub part_entry_size: u32,
     pub part_entry_start_lba: u64,
+    pub first_usable_lba: u64,
+    pub backup_lba: u64,
+    pub current_lba: u64,
+    pub header_size: u32,
 }
 
 pub struct PartitionEntry {
@@ -75,6 +79,10 @@ impl Gpt {
             num_part_entries: rd_u32(h, 0x50),
             part_entry_size: rd_u32(h, 0x54),
             part_entry_start_lba: rd_u64(h, 0x48),
+            first_usable_lba: rd_u64(h, 0x28),
+            backup_lba: rd_u64(h, 0x20),
+            current_lba: rd_u64(h, 0x18),
+            header_size: rd_u32(h, 0x0C),
         })
     }
 
@@ -94,7 +102,19 @@ impl Gpt {
         let num_part_entries = rd_u32(h, 0x50);
         let part_entry_size = rd_u32(h, 0x54);
         let part_entry_start_lba = rd_u64(h, 0x48);
-        self.header = Some(GptHeader { num_part_entries, part_entry_size, part_entry_start_lba });
+        let first_usable_lba = rd_u64(h, 0x28);
+        let backup_lba = rd_u64(h, 0x20);
+        let current_lba = rd_u64(h, 0x18);
+        let header_size = rd_u32(h, 0x0C);
+        self.header = Some(GptHeader {
+            num_part_entries,
+            part_entry_size,
+            part_entry_start_lba,
+            first_usable_lba,
+            backup_lba,
+            current_lba,
+            header_size,
+        });
         self.sectorsize = sectorsize;
 
         let start = if part_entry_start_lba != 0 {
@@ -182,6 +202,65 @@ impl Gpt {
             self.totalsectors
         );
         mstr
+    }
+
+    /// python parity (gpt.py:427-477): generate rawprogram{lun}.xml for the
+    /// parsed table (used by `rl --genxml` and `gpt <dir> --genxml`).
+    pub fn generate_rawprogram(&self, lun: u32, sectorsize: usize, directory: &str) -> std::io::Result<()> {
+        let fname = format!("rawprogram{lun}.xml");
+        let path = std::path::Path::new(directory).join(&fname);
+        let ss = sectorsize as u64;
+        let mut mstr = String::from("<?xml version=\"1.0\" ?>\n<data>\n");
+        let partofsingleimage = "false";
+        let readbackverify = "false";
+        let sparse = "false";
+        let mut sorted: Vec<(&String, &PartitionEntry)> = self.partentries.iter().collect();
+        sorted.sort_by_key(|(_, p)| p.sector);
+        for (partname, partition) in &sorted {
+            let filename = format!("{partname}.bin");
+            let size_kb = (partition.sectors * ss) as f64 / 1024.0;
+            mstr += &format!(
+                "\t<program SECTOR_SIZE_IN_BYTES=\"{}\" file_sector_offset=\"0\" filename=\"{}\" label=\"{}\" num_partition_sectors=\"{}\" partofsingleimage=\"{}\" physical_partition_number=\"{}\" readbackverify=\"{}\" size_in_KB=\"{:.1}\" sparse=\"{}\" start_byte_hex=\"{:#x}\" start_sector=\"{}\"/>\n",
+                sectorsize,
+                filename,
+                partition.name,
+                partition.sectors,
+                partofsingleimage,
+                lun,
+                readbackverify,
+                size_kb,
+                sparse,
+                partition.sector * ss,
+                partition.sector
+            );
+        }
+        let partofsingleimage = "true";
+        let sectors = self.header.as_ref().map(|h| h.first_usable_lba).unwrap_or(2);
+        let size_kb = (sectors * ss) as f64 / 1024.0;
+        mstr += &format!(
+            "\t<program SECTOR_SIZE_IN_BYTES=\"{}\" file_sector_offset=\"0\" filename=\"gpt_main{}.bin\" label=\"PrimaryGPT\" num_partition_sectors=\"{}\" partofsingleimage=\"{}\" physical_partition_number=\"{}\" readbackverify=\"{}\" size_in_KB=\"{:.1}\" sparse=\"{}\" start_byte_hex=\"0x0\" start_sector=\"0\"/>\n",
+            sectorsize, lun, sectors, partofsingleimage, lun, readbackverify, size_kb, sparse
+        );
+        let sectors = sectors.saturating_sub(1);
+        let size_kb = (sectors * ss) as f64 / 1024.0;
+        mstr += &format!(
+            "\t<program SECTOR_SIZE_IN_BYTES=\"{}\" file_sector_offset=\"0\" filename=\"gpt_backup{}.bin\" label=\"BackupGPT\" num_partition_sectors=\"{}\" partofsingleimage=\"{}\" physical_partition_number=\"{}\" readbackverify=\"{}\" size_in_KB=\"{:.1}\" sparse=\"{}\" start_byte_hex=\"({}*NUM_DISK_SECTORS)-{}.\" start_sector=\"NUM_DISK_SECTORS-{}.\"/>\n",
+            sectorsize,
+            lun,
+            sectors,
+            partofsingleimage,
+            lun,
+            readbackverify,
+            size_kb,
+            sparse,
+            sectorsize,
+            sectorsize as u64 * sectors,
+            sectors
+        );
+        mstr += "</data>";
+        std::fs::write(&path, mstr.as_bytes())?;
+        println!("Wrote partition xml as {}", path.display());
+        Ok(())
     }
 
     /// Parse a raw GPT image file, trying 512 and 4096 sector sizes.

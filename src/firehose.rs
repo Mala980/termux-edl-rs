@@ -60,6 +60,36 @@ fn attr<'r>(attrs: &'r [(String, String)], key: &str) -> Option<&'r str> {
     attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
+/// Decode an ASCII hex string (no deps; python uses binascii.unhexlify).
+fn decode_hex(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        anyhow::bail!("odd hex length");
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16).ok_or_else(|| anyhow::anyhow!("bad hex"))?;
+        let lo = (b[i + 1] as char).to_digit(16).ok_or_else(|| anyhow::anyhow!("bad hex"))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+/// Public wrapper for main.rs (pokehex).
+pub fn decode_hex_pub(s: &str) -> Result<Vec<u8>> {
+    decode_hex(s)
+}
+
+/// True when haystack contains any of the needles (bytes; python does `in`).
+fn contains_any(haystack: &[u8], needles: &[&[u8]]) -> bool {
+    needles.iter().any(|n| haystack.windows(n.len().max(1)).any(|w| w == *n))
+}
+
+fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
+    haystack.len() >= suffix.len() && &haystack[haystack.len() - suffix.len()..] == suffix
+}
+
 impl<'a> Firehose<'a> {
     pub fn new(cdc: &'a mut dyn Transport) -> Self {
         Self { cdc, cfg: FirehoseConfig::default(), supported_functions: Vec::new(), skipresponse: false, debug: false }
@@ -755,6 +785,208 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
             }
         }
         Ok(())
+    }
+
+    /// python parity (py:1672-1749): cmd_peek — dump memory via the loader's
+    /// peek command. Returns bytes; writes to `filename` when non-empty.
+    pub fn cmd_peek(&mut self, address: u64, size_in_bytes: u32, filename: &str, info: bool) -> Result<Vec<u8>> {
+        if info {
+            println!("[firehose] Peek: Address({address:#x}),Size({size_in_bytes:#x})");
+        }
+        let data = format!(
+            "<?xml version=\"1.0\" ?><data><peek address64=\"{}\" size_in_bytes=\"{}\" /></data>\n",
+            address, size_in_bytes
+        );
+        let _ = self.cdc.write(&data.as_bytes()[..data.len().min(self.cfg.max_xml_size as usize)]);
+        let mut addrinfo = self.cdc.read(0x10000, 1000).unwrap_or_default();
+        // python retries with hex-encoded attribute names when the loader
+        // echoes the unknown-cased fields back.
+        if contains_any(&addrinfo, &[b"SizeInBytes", b"Invalid parameters"]) {
+            let mut tmp = Vec::new();
+            for _ in 0..100 {
+                let c = self.cdc.read(0x10000, 1000).unwrap_or_default();
+                if c.is_empty() || contains_any(&c, &[b"NAK", b"ACK"]) {
+                    break;
+                }
+                tmp.extend_from_slice(&c);
+            }
+            let data = format!(
+                "<?xml version=\"1.0\" ?><data><peek address64=\"{:#x}\" SizeInBytes=\"{:#x}\" /></data>",
+                address, size_in_bytes
+            );
+            let _ = self.cdc.write(&data.as_bytes()[..data.len().min(self.cfg.max_xml_size as usize)]);
+            addrinfo = self.cdc.read(0x10000, 1000).unwrap_or_default();
+            if (contains_any(&addrinfo, &[b"<response"]) && contains_any(&addrinfo, &[b"NAK"]))
+                || contains_any(&addrinfo, &[b"Invalid parameters"])
+            {
+                anyhow::bail!("Peek failed: {}", String::from_utf8_lossy(&addrinfo));
+            }
+        }
+        if contains_any(&addrinfo, &[b"address"]) && contains_any(&addrinfo, &[b"can't", b"can\\'t"]) {
+            anyhow::bail!("Peek failed: {}", String::from_utf8_lossy(&addrinfo));
+        }
+        let mut wf = match filename {
+            "" => None,
+            f => Some(std::io::BufWriter::new(std::fs::File::create(f)?)),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut dataread = 0usize;
+        loop {
+            let mut received = self.cdc.read(0x10000, 1000).unwrap_or_default();
+            if received.is_empty() {
+                break;
+            }
+            // accumulate until </data>
+            let mut tmp = received.clone();
+            while !ends_with(&tmp, b"</data>") {
+                let c = self.cdc.read(0x10000, 1000).unwrap_or_default();
+                if c.is_empty() {
+                    break;
+                }
+                tmp.extend_from_slice(&c);
+                received.extend_from_slice(&c);
+            }
+            if contains_any(&tmp, &[b"<response", b"ERROR"]) {
+                break;
+            }
+            for logline in xmlparser::getlog(&tmp) {
+                let rdata: String = logline.chars().filter(|c| *c != ' ').collect();
+                let rdata = rdata.replace("0x", "");
+                match decode_hex(rdata.trim()) {
+                    Ok(b) => {
+                        dataread += b.len();
+                        if let Some(w) = &mut wf {
+                            use std::io::Write;
+                            w.write_all(&b)?;
+                        } else {
+                            out.extend_from_slice(&b);
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!("[firehose:err] Peek: bad hex log line: {logline}");
+                        anyhow::bail!("Peek: bad hex log line");
+                    }
+                }
+            }
+        }
+        if !filename.is_empty() {
+            if dataread != size_in_bytes as usize {
+                println!("[firehose] Warning: {dataread} bytes received, but expecting {size_in_bytes}!");
+            }
+            if info {
+                println!("[firehose] Bytes from {address:#x}, bytes read {dataread:#x}, written to {filename}.");
+            }
+        }
+        Ok(out)
+    }
+
+    /// python parity (py:1592-1670): cmd_poke — write bytes to memory via the
+    /// loader's poke command, maxsize=8 bytes per command.
+    pub fn cmd_poke(&mut self, address: u64, wfdata: &[u8], filename: &str, info: bool) -> Result<bool> {
+        let size_in_bytes = if !filename.is_empty() {
+            std::fs::read(filename)?
+        } else {
+            wfdata.to_vec()
+        };
+        let data = &size_in_bytes;
+        let size = data.len();
+        if info {
+            println!("[firehose] Poke: Address({address:#x}),Size({size:#x})");
+        }
+        let mut maxsize = 8usize;
+        let mut lengthtowrite = size;
+        if lengthtowrite < maxsize {
+            maxsize = lengthtowrite;
+        }
+        let mut pos = 0usize;
+        while lengthtowrite > 0 {
+            let content: u128 = {
+                let mut c: u128 = 0;
+                for i in 0..maxsize {
+                    c = (c << 8) + data[pos + maxsize - i - 1] as u128;
+                }
+                c
+            };
+            let xdata = format!(
+                "<?xml version=\"1.0\" ?><data><poke address64=\"{}\" size_in_bytes=\"{}\" value64=\"{:#x}\" /></data>\n",
+                address + pos as u64,
+                maxsize,
+                content
+            );
+            let _ = self.cdc.write(&xdata.as_bytes()[..xdata.len().min(self.cfg.max_xml_size as usize)]);
+            let addrinfo = self.cdc.read(0x10000, 1000).unwrap_or_default();
+            if contains_any(&addrinfo, &[b"SizeInBytes", b"Invalid parameters"]) {
+                let xdata = format!(
+                    "<?xml version=\"1.0\" ?><data><poke address64=\"{}\" SizeInBytes=\"{}\" value64=\"{:#x}\" /></data>\n",
+                    address + pos as u64,
+                    maxsize,
+                    content
+                );
+                let _ = self.cdc.write(&xdata.as_bytes()[..xdata.len().min(self.cfg.max_xml_size as usize)]);
+                let addrinfo = self.cdc.read(0x10000, 1000).unwrap_or_default();
+                if contains_any(&addrinfo, &[b"<response"]) && contains_any(&addrinfo, &[b"NAK"]) {
+                    eprintln!("[firehose:err] Poke failed: {}", String::from_utf8_lossy(&addrinfo));
+                    return Ok(false);
+                }
+            }
+            if contains_any(&addrinfo, &[b"address"]) && contains_any(&addrinfo, &[b"can't"]) {
+                eprintln!("[firehose:err] Poke failed: {}", String::from_utf8_lossy(&addrinfo));
+                return Ok(false);
+            }
+            let addrinfo = self.cdc.read(0x10000, 1000).unwrap_or_default();
+            if contains_any(&addrinfo, &[b"<response"]) && contains_any(&addrinfo, &[b"NAK"]) {
+                eprintln!("[firehose:err] Poke failed: {}", String::from_utf8_lossy(&addrinfo));
+                return Ok(false);
+            }
+            pos += maxsize;
+            lengthtowrite -= maxsize;
+            if lengthtowrite < maxsize {
+                maxsize = lengthtowrite;
+            }
+        }
+        if info {
+            println!("[firehose] Done writing.");
+        }
+        Ok(true)
+    }
+
+    /// python parity (py:413-425): cmd_send — generic firehose command.
+    pub fn cmd_send(&mut self, content: &str) -> Result<String> {
+        let data = format!("<?xml version=\"1.0\" ?><data>\n<{content} /></data>");
+        let val = self.xmlsend(data.as_bytes(), false);
+        if val.resp {
+            Ok(String::from_utf8_lossy(&val.data).to_string())
+        } else {
+            eprintln!("[firehose:err] {content} failed.");
+            eprintln!("[firehose:err] {}", val.error);
+            Ok(val.error)
+        }
+    }
+
+    /// python parity (py:355-364): cmd_xml — send an xml file.
+    pub fn cmd_xml(&mut self, filename: &str) -> Result<String> {
+        let data = std::fs::read(filename)?;
+        let val = self.xmlsend(&data, false);
+        if val.resp {
+            println!("[firehose] Command succeeded.{}", String::from_utf8_lossy(&val.data));
+            Ok(String::from_utf8_lossy(&val.data).to_string())
+        } else {
+            eprintln!("[firehose:err] Command failed:{}", val.error);
+            Ok(val.error)
+        }
+    }
+
+    /// python parity (py:1768-1780): cmd_rawxml — send a raw xml string.
+    pub fn cmd_rawxml(&mut self, data: &str) -> Result<String> {
+        let val = self.xmlsend(data.as_bytes(), false);
+        if val.resp {
+            println!("[firehose] {data} succeeded.");
+            Ok(String::from_utf8_lossy(&val.data).to_string())
+        } else {
+            eprintln!("[firehose:err] {data} failed.");
+            eprintln!("[firehose:err] {}", val.error);
+            anyhow::bail!("rawxml failed");
+        }
     }
 
     pub fn getluns(&self, lun_arg: Option<u32>) -> Vec<u32> {

@@ -18,7 +18,13 @@ struct Args {
     /// Save gpt table to given directory
     #[arg(long)]
     gpt: Option<String>,
-    /// Read flash to filename
+    /// Write rawprogram[lun].xml alongside gpt dumps (with --gpt / --rl)
+    #[arg(long)]
+    genxml: bool,
+    /// Skip partitions matching names (comma separated, with --rl)
+    #[arg(long)]
+    skip: Option<String>,
+    /// Read flash to filename (supports comma lists: r boot_a,boot_b a.img,b.img)
     #[arg(long, num_args = 2)]
     r: Option<Vec<String>>,
     /// Read all partitions from flash to a directory
@@ -48,12 +54,54 @@ struct Args {
     /// Erase sectors: <start_sector> <sectors>
     #[arg(long, num_args = 2)]
     es: Option<Vec<String>>,
+    /// Erase sector count from partition: <partitionname> <sectors>
+    #[arg(long, num_args = 2)]
+    ep: Option<Vec<String>>,
     /// QFIL raw programming: <rawprogram[,rawprogram2...]> <patch[,patch2...]> <imagedir>
     #[arg(long, num_args = 3)]
     qfil: Option<Vec<String>>,
     /// Read crypto footer
     #[arg(long)]
     footer: Option<String>,
+    /// Dump memory: <offset> <length> <filename>
+    #[arg(long, num_args = 3)]
+    peek: Option<Vec<String>>,
+    /// Dump memory as hex string: <offset> <length>
+    #[arg(long, num_args = 2)]
+    peekhex: Option<Vec<String>>,
+    /// Dump DWORD at offset
+    #[arg(long)]
+    peekdword: Option<String>,
+    /// Dump QWORD at offset
+    #[arg(long)]
+    peekqword: Option<String>,
+    /// Dump memory table
+    #[arg(long)]
+    memtbl: Option<String>,
+    /// Write filename to memory at offset: <offset> <filename>
+    #[arg(long, num_args = 2)]
+    poke: Option<Vec<String>>,
+    /// Write hex string at offset: <offset> <hexstring>
+    #[arg(long, num_args = 2)]
+    pokehex: Option<Vec<String>>,
+    /// Write DWORD to memory: <offset> <data>
+    #[arg(long, num_args = 2)]
+    pokedword: Option<Vec<String>>,
+    /// Write QWORD to memory: <offset> <data>
+    #[arg(long, num_args = 2)]
+    pokeqword: Option<Vec<String>>,
+    /// Copy memory: <srcoffset> <size> (python memcpy takes dst,size? -> srcoffset,size then copies to... python: memcpy srcoffset size dstoffset)
+    #[arg(long, num_args = 3)]
+    memcpy: Option<Vec<String>>,
+    /// Send firehose command
+    #[arg(long)]
+    send: Option<String>,
+    /// Send firehose xml file
+    #[arg(long)]
+    xml: Option<String>,
+    /// Send firehose xml raw string
+    #[arg(long)]
+    rawxml: Option<String>,
     /// Send firehose nop
     #[arg(long)]
     nop: bool,
@@ -72,6 +120,15 @@ struct Args {
     /// Print storage info
     #[arg(long)]
     getstorageinfo: bool,
+    /// Change bootable storage drive to lun number
+    #[arg(long)]
+    setbootablestoragedrive: Option<u32>,
+    /// Get active A/B slot
+    #[arg(long)]
+    getactiveslot: bool,
+    /// Set active A/B slot (a|b)
+    #[arg(long)]
+    setactiveslot: Option<String>,
     /// Enable verbose mode
     #[arg(long)]
     debugmode: bool,
@@ -93,6 +150,9 @@ struct Args {
     /// Set default sector size
     #[arg(long)]
     sectorsize: Option<u32>,
+    /// Set NAND pages per block (firehose configure attribute)
+    #[arg(long)]
+    pagesperblock: Option<u32>,
     /// Do not allow any writes to flash (simulate only)
     #[arg(long)]
     skipwrite: bool,
@@ -111,13 +171,114 @@ struct Args {
     /// Set the maximum payload for EDL
     #[arg(long, default_value_t = 0x100000)]
     maxpayload: u32,
+    /// Set the device model value (passed through, rarely needed)
+    #[arg(long)]
+    devicemodel: Option<String>,
+    /// Dump memory (0x900E mode) — requires streaming-mode device
+    #[arg(long)]
+    memorydump: bool,
+    /// Run tcp/ip server — not implemented in this port
+    #[arg(long)]
+    server: bool,
+    /// Enable submodules (e.g. oemunlock) — not implemented in this port
+    #[arg(long, num_args = 2)]
+    modules: Option<Vec<String>>,
+    /// UFS provision — not implemented in this port
+    #[arg(long)]
+    provision: Option<String>,
     /// List connected EDL devices and exit
     #[arg(long)]
     list: bool,
 }
 
+impl Args {
+    fn memorydump_requested(&self) -> bool {
+        self.memorydump
+    }
+    fn server_requested(&self) -> bool {
+        self.server
+    }
+    fn modules_requested(&self) -> bool {
+        self.modules.is_some()
+    }
+}
+
+/// Commands that python accepts as the FIRST positional word ("edl printgpt").
+/// Maps command word -> (long flag, number of positional values it consumes).
+const COMMAND_TABLE: &[(&str, &str, usize)] = &[
+    ("printgpt", "--printgpt", 0),
+    ("gpt", "--gpt", 1),
+    ("r", "--r", 2),
+    ("rl", "--rl", 1),
+    ("rf", "--rf", 1),
+    ("rs", "--rs", 3),
+    ("w", "--w", 2),
+    ("wl", "--wl", 1),
+    ("wf", "--wf", 1),
+    ("ws", "--ws", 2),
+    ("e", "--e", 1),
+    ("es", "--es", 2),
+    ("ep", "--ep", 2),
+    ("qfil", "--qfil", 3),
+    ("footer", "--footer", 1),
+    ("peek", "--peek", 3),
+    ("peekhex", "--peekhex", 2),
+    ("peekdword", "--peekdword", 1),
+    ("peekqword", "--peekqword", 1),
+    ("memtbl", "--memtbl", 1),
+    ("poke", "--poke", 2),
+    ("pokehex", "--pokehex", 2),
+    ("pokedword", "--pokedword", 2),
+    ("pokeqword", "--pokeqword", 2),
+    ("memcpy", "--memcpy", 3),
+    ("secureboot", "--secureboot", 0),
+    ("pbl", "--pbl", 1),
+    ("qfp", "--qfp", 1),
+    ("getstorageinfo", "--getstorageinfo", 0),
+    ("setbootablestoragedrive", "--setbootablestoragedrive", 1),
+    ("getactiveslot", "--getactiveslot", 0),
+    ("setactiveslot", "--setactiveslot", 1),
+    ("send", "--send", 1),
+    ("xml", "--xml", 1),
+    ("rawxml", "--rawxml", 1),
+    ("reset", "--reset", 0),
+    ("nop", "--nop", 0),
+    ("memorydump", "--memorydump", 0),
+    ("server", "--server", 0),
+    ("modules", "--modules", 2),
+    ("provision", "--provision", 1),
+];
+
+/// Convert python-style argv ("edl printgpt", "edl w boot boot.img") into
+/// clap-style flags ("edl --printgpt", "edl --w boot boot.img"). Options like
+/// --memory=ufs / --lun=4 are already valid clap syntax.
+fn translate_python_style(argv: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    let mut it = argv.into_iter().peekable();
+    while let Some(a) = it.next() {
+        if !a.starts_with('-') {
+            if let Some((_, flag, nvals)) = COMMAND_TABLE.iter().find(|(cmd, _, _)| *cmd == a) {
+                out.push(flag.to_string());
+                for _ in 0..*nvals {
+                    if let Some(v) = it.next() {
+                        out.push(v);
+                    }
+                }
+                continue;
+            }
+            eprintln!("Unknown/Missing command, a command is required. Try --help.");
+            std::process::exit(1);
+        }
+        out.push(a);
+    }
+    out
+}
+
 fn main() -> Result<()> {
-    let args = Args::parse();
+    // parse_from expects argv WITH the program name as item 0.
+    let mut argv: Vec<String> = vec!["edl-rs".to_string()];
+    argv.extend(translate_python_style(std::env::args().skip(1).collect()));
+    let args = Args::parse_from(argv);
     println!("Qualcomm Sahara / Firehose EDL Client (Rust) V1.0 (c) B.Kerler 2018-2025, rust port Mala980.");
 
     if args.list && on_termux() {
@@ -161,14 +322,35 @@ fn main() -> Result<()> {
         || args.ws.is_some()
         || args.e.is_some()
         || args.es.is_some()
+        || args.ep.is_some()
         || args.qfil.is_some()
         || args.footer.is_some()
+        || args.peek.is_some()
+        || args.peekhex.is_some()
+        || args.peekdword.is_some()
+        || args.peekqword.is_some()
+        || args.memtbl.is_some()
+        || args.poke.is_some()
+        || args.pokehex.is_some()
+        || args.pokedword.is_some()
+        || args.pokeqword.is_some()
+        || args.memcpy.is_some()
+        || args.send.is_some()
+        || args.xml.is_some()
+        || args.rawxml.is_some()
         || args.nop
         || args.reset.is_some()
         || args.secureboot
         || args.pbl.is_some()
         || args.qfp.is_some()
-        || args.getstorageinfo;
+        || args.getstorageinfo
+        || args.setbootablestoragedrive.is_some()
+        || args.getactiveslot
+        || args.setactiveslot.is_some()
+        || args.memorydump_requested()
+        || args.server_requested()
+        || args.modules_requested()
+        || args.provision.is_some();
     if !has_cmd {
         eprintln!("No command given. Use --help for usage.");
         std::process::exit(1);
@@ -293,6 +475,9 @@ fn dispatch<'a>(
                     println!("Dumped GPT from Lun {lun} to {dir}/gpt_main{lun}.bin");
                     let backup = data[ss as usize * 2..].to_vec();
                     std::fs::write(format!("{dir}/gpt_backup{lun}.bin"), backup)?;
+                    if args.genxml {
+                        g.generate_rawprogram(*lun, ss as usize, dir)?;
+                    }
                 } else {
                     eprintln!("Couldn't fetch GPT on lun {lun}");
                 }
@@ -337,6 +522,12 @@ fn dispatch<'a>(
     
         if let Some(dir) = &args.rl {
             std::fs::create_dir_all(dir)?;
+            // python parity (firehose_client.py:281-288): --skip=part1,part2
+            let skip: Vec<String> = args
+                .skip
+                .as_ref()
+                .map(|s| s.split(',').map(|x| x.to_string()).collect())
+                .unwrap_or_default();
             for lun in luns {
                 let storedir = if luns.len() > 1 {
                     let d = format!("{dir}/lun{lun}");
@@ -347,7 +538,25 @@ fn dispatch<'a>(
                 };
                 if let Some((data, g)) = fh.get_gpt(*lun, Some(ss))? {
                     std::fs::write(format!("{storedir}/gpt_main{lun}.bin"), &data)?;
+                    // python also writes gpt_backup{lun}.bin (from sector 2 onward)
+                    let backup_start = (ss as usize * 2).min(data.len());
+                    std::fs::write(format!("{storedir}/gpt_backup{lun}.bin"), &data[backup_start..])?;
+                    if args.genxml {
+                        g.generate_rawprogram(*lun, ss as usize, &storedir)?;
+                    }
+                    // python skip uses fnmatch patterns; simple glob-ish match
+                    let skipped: Vec<&String> = skip
+                        .iter()
+                        .filter(|pat| {
+                            g.partentries.keys().any(|name| {
+                                glob_match(pat, name) || name == *pat
+                            })
+                        })
+                        .collect();
                     for (name, p) in &g.partentries {
+                        if skipped.iter().any(|s| *s == name) {
+                            continue;
+                        }
                         let out = format!("{storedir}/{name}.bin");
                         println!("Dumping partition {name} with sector count {} as {out}.", p.sectors);
                         let _ = fh.cmd_read(*lun, p.sector, p.sectors, &out, true);
@@ -534,6 +743,196 @@ fn dispatch<'a>(
             return Ok(());
         }
     
+        if let Some(parts) = &args.ep {
+            if args.skipwrite {
+                eprintln!("[edl] --skipwrite set: refusing to write.");
+                return Ok(());
+            }
+            // python parity (firehose_client.py:860-884): erase <sectors> from
+            // <partitionname>'s start sector.
+            let (partitionname, sectors_s) = (parts[0].clone(), parts[1].clone());
+            let sectors: u64 = parse_num(&sectors_s)?;
+            let lun = args.lun.unwrap_or(0);
+            let (_, g) = fh
+                .get_gpt(lun, Some(ss))?
+                .ok_or_else(|| anyhow!("Couldn't fetch GPT"))?;
+            let p = g
+                .partentries
+                .get(&partitionname.to_lowercase())
+                .or_else(|| g.partentries.get(partitionname.as_str()))
+                .ok_or_else(|| anyhow!("Couldn't detect partition: {partitionname}"))?;
+            fh.cmd_erase(lun, p.sector, sectors, true)?;
+            println!(
+                "Erased {partitionname} starting at sector {} with sector count {sectors}.",
+                p.sector
+            );
+            return Ok(());
+        }
+
+        // --- peek / poke family (loader memory commands) ---
+        let check_peek = || -> Result<()> {
+            if !fh.supported_functions.is_empty()
+                && !fh.supported_functions.iter().any(|f| f.eq_ignore_ascii_case("peek"))
+            {
+                anyhow::bail!("Peek command isn't supported by edl loader");
+            }
+            Ok(())
+        };
+
+        if let Some(parts) = &args.peek {
+            check_peek()?;
+            let offset = parse_num(&parts[0])?;
+            let length: u32 = parse_num(&parts[1])? as u32;
+            let filename = &parts[2];
+            fh.cmd_peek(offset, length, filename, true)?;
+            println!("Dumped {length} bytes from offset {offset:#x} as {filename}.");
+            return Ok(());
+        }
+        if let Some(parts) = &args.peekhex {
+            check_peek()?;
+            let offset = parse_num(&parts[0])?;
+            let length: u32 = parse_num(&parts[1])? as u32;
+            let data = fh.cmd_peek(offset, length, "", true)?;
+            println!("{}", data.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            return Ok(());
+        }
+        if let Some(offset_s) = &args.peekdword {
+            check_peek()?;
+            let offset = parse_num(offset_s)?;
+            let data = fh.cmd_peek(offset, 4, "", true)?;
+            if data.len() == 4 {
+                println!("{:#x}", u32::from_le_bytes([data[0], data[1], data[2], data[3]]));
+            }
+            return Ok(());
+        }
+        if let Some(offset_s) = &args.peekqword {
+            check_peek()?;
+            let offset = parse_num(offset_s)?;
+            let data = fh.cmd_peek(offset, 8, "", true)?;
+            if data.len() == 8 {
+                println!("{:#x}", u64::from_le_bytes(data[..8].try_into().unwrap()));
+            }
+            return Ok(());
+        }
+        if let Some(filename) = &args.memtbl {
+            // python reads the memtbl via a known chipset offset; the chipset
+            // table isn't ported, so read from the common 0x200000 memtbl ptr.
+            check_peek()?;
+            let data = fh.cmd_peek(0x200000, 0x1000, filename, true)?;
+            println!("Dumped memtbl ({} bytes) as {filename}.", data.len());
+            return Ok(());
+        }
+        if let Some(parts) = &args.poke {
+            check_peek()?;
+            let offset = parse_num(&parts[0])?;
+            fh.cmd_poke(offset, &[], &parts[1], true)?;
+            return Ok(());
+        }
+        if let Some(parts) = &args.pokehex {
+            check_peek()?;
+            let offset = parse_num(&parts[0])?;
+            let hexstr: String = parts[1].chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            let data = crate::firehose::decode_hex_pub(&hexstr)?;
+            fh.cmd_poke(offset, &data, "", true)?;
+            return Ok(());
+        }
+        if let Some(parts) = &args.pokedword {
+            check_peek()?;
+            let offset = parse_num(&parts[0])?;
+            let v = parse_num(&parts[1])? as u32;
+            fh.cmd_poke(offset, &v.to_le_bytes(), "", true)?;
+            return Ok(());
+        }
+        if let Some(parts) = &args.pokeqword {
+            check_peek()?;
+            let offset = parse_num(&parts[0])?;
+            let v = parse_num(&parts[1])?;
+            fh.cmd_poke(offset, &v.to_le_bytes(), "", true)?;
+            return Ok(());
+        }
+        if let Some(parts) = &args.memcpy {
+            check_peek()?;
+            // python (edl.py memcpy <srcoffset> <size> <dstoffset>): peek src,
+            // poke dst.
+            let src = parse_num(&parts[0])?;
+            let size: u32 = parse_num(&parts[1])? as u32;
+            let dst = parse_num(&parts[2])?;
+            let data = fh.cmd_peek(src, size, "", true)?;
+            if !data.is_empty() && fh.cmd_poke(dst, &data, "", true)? {
+                println!("Copied {size} bytes from {src:#x} to {dst:#x}.");
+                return Ok(());
+            }
+            return Err(anyhow!("memcpy failed"));
+        }
+
+        // --- raw firehose command passthrough ---
+        if let Some(cmd) = &args.send {
+            let resp = fh.cmd_send(cmd)?;
+            println!("\n{resp}");
+            return Ok(());
+        }
+        if let Some(file) = &args.xml {
+            fh.cmd_xml(file)?;
+            return Ok(());
+        }
+        if let Some(s) = &args.rawxml {
+            fh.cmd_rawxml(s)?;
+            return Ok(());
+        }
+
+        if let Some(lun_num) = args.setbootablestoragedrive {
+            if fh.cmd_setbootablestoragedrive(lun_num) {
+                return Ok(());
+            }
+            return Err(anyhow!("setbootablestoragedrive failed"));
+        }
+
+        if args.getactiveslot {
+            // python parity (firehose_client.py:646-670): check boot_a/boot_b
+            // active flag in the backup GPT.
+            let lun = args.lun.unwrap_or(0);
+            let (_, g) = fh
+                .get_gpt(lun, Some(ss))?
+                .ok_or_else(|| anyhow!("Couldn't fetch GPT"))?;
+            for (slot, partname) in [("a", "boot_a"), ("b", "boot_b")] {
+                if let Some(p) = g.partentries.get(partname) {
+                    let active = ((p.flags >> (crate::gpt::AB_FLAG_OFFSET * 8)) & 0xFF)
+                        & crate::gpt::AB_PARTITION_ATTR_SLOT_ACTIVE
+                        == crate::gpt::AB_PARTITION_ATTR_SLOT_ACTIVE;
+                    if active {
+                        println!("Current active slot: {slot}");
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(anyhow!("Can't detect active slot. Please make sure your device has slot A/B"));
+        }
+
+        if let Some(slot) = &args.setactiveslot {
+            // A full setactiveslot port patches GPT entries + CRCs and fires
+            // <patch> commands (python firehose.py:1350-1500, ~150 lines).
+            // Error honestly until ported.
+            let _ = slot;
+            return Err(anyhow!(
+                "setactiveslot is not implemented in this Rust port yet (GPT patch/CRC rewrite path pending)."
+            ));
+        }
+
+        if args.memorydump {
+            return Err(anyhow!("memorydump requires a 0x900E streaming-mode device; streaming mode is not implemented in this Rust port."));
+        }
+        if args.server {
+            return Err(anyhow!("server (tcp/ip) is not implemented in this Rust port."));
+        }
+        if let Some(parts) = &args.modules {
+            let _ = parts;
+            return Err(anyhow!("modules (submodules like oemunlock) are not implemented in this Rust port."));
+        }
+        if let Some(f) = &args.provision {
+            let _ = f;
+            return Err(anyhow!("provision (UFS) is not implemented in this Rust port."));
+        }
+
         if args.secureboot || args.pbl.is_some() || args.qfp.is_some() {
             return Err(anyhow!("secureboot/pbl/qfp need peek support in the loader; not implemented in this Rust port yet."));
         }
@@ -644,6 +1043,28 @@ fn run(args: Args) -> Result<()> {
     let dispatch_result = dispatch(&mut fh, &args, luns_ref, ss);
 
         dispatch_result
+}
+
+/// Minimal fnmatch-style glob (python fnmatch.filter): '*' and '?'.
+fn glob_match(pat: &str, name: &str) -> bool {
+    fn rec(p: &[u8], n: &[u8]) -> bool {
+        if p.is_empty() {
+            return n.is_empty();
+        }
+        match p[0] {
+            b'*' => {
+                for i in 0..=n.len() {
+                    if rec(&p[1..], &n[i..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+            b'?' => !n.is_empty() && rec(&p[1..], &n[1..]),
+            c => !n.is_empty() && n[0].eq_ignore_ascii_case(&c) && rec(&p[1..], &n[1..]),
+        }
+    }
+    rec(pat.as_bytes(), name.as_bytes())
 }
 
 fn parse_num(s: &str) -> Result<u64> {
