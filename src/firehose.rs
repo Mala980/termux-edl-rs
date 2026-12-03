@@ -584,6 +584,69 @@ pub fn xmlsend(&mut self, data: &[u8], skipresponse: bool) -> FirehoseResponse {
         display: bool,
     ) -> Result<bool> {
         let filedata = std::fs::read(filename)?;
+        // python parity (firehose.py:473-535): detect QCSparse; when sparse,
+        // stream the UNSPARSED bytes (total = sparse.getsize()) instead of the
+        // raw file, so sparse system/vendor images flash correctly.
+        if filedata.len() >= 28 && u32::from_le_bytes([filedata[0], filedata[1], filedata[2], filedata[3]]) == 0xED26FF3A {
+            let mut sp = crate::sparse::QcSparse::readheader(&filedata)
+                .map_err(|e| anyhow!("sparse image '{filename}': {e}"))?;
+            println!("[firehose] Sparse Format detected. Using unpacked image.");
+            let total = sp
+                .getsize()
+                .map_err(|e| anyhow!("sparse image '{filename}': {e}"))? as usize;
+            let ss = self.cfg.sector_size as usize;
+            let mut num_partition_sectors = total / ss;
+            if total % ss != 0 {
+                num_partition_sectors += 1;
+            }
+            if display {
+                println!(
+                    "[firehose] Writing to physical partition {physical_partition_number}, sector {start_sector}, sectors {num_partition_sectors}"
+                );
+            }
+            let mut data = format!(
+                "<?xml version=\"1.0\" ?><data><program SECTOR_SIZE_IN_BYTES=\"{}\" num_partition_sectors=\"{}\" \
+                 physical_partition_number=\"{}\" start_sector=\"{}\"",
+                self.cfg.sector_size, num_partition_sectors, physical_partition_number, start_sector
+            );
+            data += &self.nand_pages_attr();
+            data += " /></data>";
+            let rsp = self.xmlsend(data.as_bytes(), self.skipresponse);
+            if !rsp.resp {
+                eprintln!("[firehose:err] {}", rsp.error);
+                return Ok(false);
+            }
+            let maxpayload = self.cfg.max_payload_size_to_target as usize;
+            let mut bytestowrite = total;
+            while bytestowrite > 0 {
+                let wlen = bytestowrite.min(maxpayload);
+                let mut wdata = sp
+                    .read(wlen)
+                    .map_err(|e| anyhow!("sparse image '{filename}': {e}"))?;
+                bytestowrite -= wlen;
+                if wlen % ss != 0 {
+                    let fill = (wlen / ss + 1) * ss;
+                    wdata.resize(fill, 0);
+                }
+                self.cdc.write(&wdata)?;
+                let _ = self.cdc.write(b"");
+                show_progress("Write", total - bytestowrite, total);
+            }
+            let wd = self.wait_for_data();
+            let log = xmlparser::getlog(&wd);
+            let attrs = xmlparser::getresponse(&wd);
+            if attr(&attrs, "value").unwrap_or("") != "ACK" {
+                eprintln!("[firehose:err] Program failed:");
+                for line in &log {
+                    eprintln!("  {line}");
+                }
+                return Ok(false);
+            }
+            if display {
+                show_progress("Write", total, total);
+            }
+            return Ok(true);
+        }
         self.cmd_program_buffer(physical_partition_number, start_sector, &filedata, display)
     }
 
